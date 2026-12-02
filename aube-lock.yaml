@@ -14,7 +14,7 @@ overrides:
   sharp: 0.35.0
   source-map-js: 1.2.2
   undici: 7.29.0
-  ws: 8.21.0
+  ws: 8.23.1
 
 time:
   '@axe-core/playwright@4.13.0': 2026-08-11T17:07:40.763Z
@@ -1909,8 +1909,8 @@ packages:
       '@cloudflare/workers-types':
         optional: true
 
-  ws@8.21.0:
-    resolution: {integrity: sha512-Vsp28b7DRcimFQvrqu2Wek3z1iYxDCWqHYB8Qsnk/S4RfaCQzPGPyBNuVjJV3cd6UiKtUtp6sNM77gWvzcCH+g==}
+  ws@8.23.1:
+    resolution: {integrity: sha512-1rzWDSN0NOi3tpwgHsQExjWRoKUGtjCkJ2gZRaaRtzhYLboMytOI9pj9PU7yCgY37auqdd4OyLofZDbkeuZmPA==}
     engines: {node: '>=10.0.0'}
     peerDependencies:
       bufferutil: ^4.0.1
@@ -2132,7 +2132,7 @@ snapshots:
   '@libsql/isomorphic-ws@0.1.5':
     dependencies:
       '@types/ws': 8.18.1
-      ws: 8.21.0
+      ws: 8.23.1
 
   '@libsql/linux-arm64-gnu@0.5.29': {}
 
@@ -2848,7 +2848,7 @@ snapshots:
       sharp: 0.35.0
       undici: 7.29.0
       workerd: 1.20260811.1
-      ws: 8.21.0
+      ws: 8.23.1
       youch: 4.1.0-beta.10
 
   minimatch@10.2.6:
@@ -3215,7 +3215,7 @@ snapshots:
     optionalDependencies:
       fsevents: 2.3.3
 
-  ws@8.21.0: {}
+  ws@8.23.1: {}
 
   yaml@1.10.3: {}
 

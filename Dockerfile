@@ -65,7 +65,7 @@ LABEL org.opencontainers.image.title="author" \
 
 WORKDIR /app
 
-RUN apk upgrade --no-cache libcrypto3 libssl3 \
+RUN apk upgrade --no-cache libcrypto3 libssl3 busybox busybox-binsh ssl_client \
     && rm -rf \
       /usr/local/bin/corepack \
       /usr/local/bin/npm \

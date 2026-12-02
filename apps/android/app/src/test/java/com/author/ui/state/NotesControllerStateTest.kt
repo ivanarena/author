@@ -10,14 +10,26 @@ class NotesControllerStateTest {
       EditorSyncStatus("Synced", EditorSyncTone.Success),
       status(hasToken = true, remoteSyncEnabled = true),
     )
-    assertEquals(EditorSyncStatus("Changes saved", EditorSyncTone.Success), status())
+    assertEquals(EditorSyncStatus("Changes saved", EditorSyncTone.Success), status(hasToken = true))
+  }
+
+  @Test
+  fun compactEditorSyncStatusDoesNotShowSavingForever() {
+    assertEquals(
+      EditorSyncStatus("Saved on device", EditorSyncTone.Success),
+      status(noteStatus = "pending", pendingSyncCount = 3),
+    )
+    assertEquals(
+      EditorSyncStatus("Conflict", EditorSyncTone.Error),
+      status(noteStatus = "conflict", conflictCount = 1),
+    )
   }
 
   @Test
   fun compactEditorSyncStatusUsesNeutralLabelsWhileWorkIsPending() {
     assertEquals(
       EditorSyncStatus("Saving", EditorSyncTone.Neutral),
-      status(noteStatus = "pending", pendingSyncCount = 1),
+      status(noteStatus = "pending", hasToken = true, pendingSyncCount = 1),
     )
     assertEquals(EditorSyncStatus("Syncing", EditorSyncTone.Neutral), status(isSyncing = true))
     assertEquals(
@@ -34,7 +46,7 @@ class NotesControllerStateTest {
     )
     assertEquals(
       EditorSyncStatus("Sync failed", EditorSyncTone.Error),
-      status(remoteSyncState = "error"),
+      status(hasToken = true, remoteSyncState = "error"),
     )
   }
 

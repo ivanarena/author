@@ -45,6 +45,7 @@ internal fun NotebookSidebar(
   onFilterPicked: () -> Unit = {},
 ) {
   val membershipNotes = selectedNotebookMembershipNotes(controller)
+  val reserveMarker = membershipNotes.isNotEmpty()
   Column(
     modifier.padding(horizontal = pageHorizontalPadding(), vertical = 12.dp),
     verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -56,6 +57,7 @@ internal fun NotebookSidebar(
           "All notes",
           notebookCountLabel(controller.notes.size),
           controller.filterId == "all",
+          reserveTrailing = reserveMarker,
         ) {
           controller.filterId = "all"
           onFilterPicked()
@@ -74,6 +76,7 @@ internal fun NotebookSidebar(
                 if (membershipNotes.size == 1) "Selected note is in Favorites"
                 else "Selected notes are in Favorites",
             ),
+          reserveTrailing = reserveMarker,
         ) {
           controller.filterId = NOTE_FILTER_FAVORITES_ID
           onFilterPicked()
@@ -94,6 +97,7 @@ internal fun NotebookSidebar(
                 if (membershipNotes.size == 1) "Selected note is unfiled"
                 else "Selected notes are unfiled",
             ),
+          reserveTrailing = reserveMarker,
         ) {
           controller.filterId = "unfiled"
           onFilterPicked()
@@ -106,6 +110,7 @@ internal fun NotebookSidebar(
         NotebookRow(
           controller,
           notebook,
+          reserveMarker = reserveMarker,
           membershipMarked =
             membershipNotes.isNotEmpty() &&
               membershipNotes.all { noteNotebookIds(it).contains(notebook.id) },
@@ -122,6 +127,7 @@ internal fun NotebookSidebar(
           "Trash",
           notebookCountLabel(controller.trash.size),
           controller.filterId == "trash",
+          reserveTrailing = reserveMarker,
         ) {
           controller.filterId = "trash"
           onFilterPicked()
@@ -153,8 +159,9 @@ private fun selectedMembershipTrailing(
       Icon(
         Icons.Outlined.Check,
         contentDescription,
-        modifier = Modifier.size(18.dp),
-        tint = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.size(16.dp),
+        // Muted: it describes the open note, not the active filter (which is the highlighted row).
+        tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.46f),
       )
     }
   }
@@ -201,6 +208,7 @@ private fun NotebookRow(
   notebook: LocalNotebook,
   membershipMarked: Boolean,
   membershipContentDescription: String,
+  reserveMarker: Boolean,
   onPicked: () -> Unit = {},
 ) {
   if (controller.renamingNotebookId == notebook.id) {
@@ -220,6 +228,7 @@ private fun NotebookRow(
         count = (controller.notebookCounts[notebook.id] ?: 0).toString(),
         active = controller.filterId == notebook.id,
         trailing = selectedMembershipTrailing(membershipMarked, membershipContentDescription),
+        reserveTrailing = reserveMarker,
         onLongClick = { open = true },
       ) {
         controller.filterId = notebook.id

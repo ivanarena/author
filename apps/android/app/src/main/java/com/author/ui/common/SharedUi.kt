@@ -6,6 +6,7 @@ import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -78,6 +79,7 @@ import com.author.ui.theme.*
 
 @Composable
 internal fun PageHeader(
+  title: String = "",
   leading: @Composable RowScope.() -> Unit = {},
   actions: @Composable RowScope.() -> Unit = {},
 ) {
@@ -92,7 +94,15 @@ internal fun PageHeader(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
       ) {
         leading()
-        Spacer(Modifier.weight(1f))
+        Text(
+          title,
+          modifier = Modifier.weight(1f),
+          color = MaterialTheme.colorScheme.onSurface,
+          fontSize = AppTextSize.Title,
+          fontWeight = FontWeight.Bold,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
         actions()
       }
     }
@@ -269,6 +279,8 @@ internal fun NavRow(
   count: String,
   active: Boolean,
   trailing: @Composable (() -> Unit)? = null,
+  // Keeps the count column aligned when only some rows in the list show a trailing marker.
+  reserveTrailing: Boolean = false,
   onLongClick: (() -> Unit)? = null,
   onClick: () -> Unit,
 ) {
@@ -314,8 +326,8 @@ internal fun NavRow(
           maxLines = 1,
         )
       }
-      if (trailing != null) {
-        Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) { trailing() }
+      if (trailing != null || reserveTrailing) {
+        Box(Modifier.size(32.dp), contentAlignment = Alignment.CenterEnd) { trailing?.invoke() }
       }
     }
   }
@@ -334,6 +346,21 @@ internal fun DropdownSectionLabel(label: String) {
     fontSize = AppTextSize.Label,
     fontWeight = FontWeight.Bold,
     modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 4.dp),
+  )
+}
+
+/**
+ * Section label inside a modal. Aligned with the left edge of the cards and option rows below it,
+ * like the settings group labels; [DropdownSectionLabel] is indented for menu items instead.
+ */
+@Composable
+internal fun ModalSectionLabel(label: String) {
+  Text(
+    label,
+    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.52f),
+    fontSize = AppTextSize.Label,
+    fontWeight = FontWeight.Bold,
+    modifier = Modifier.padding(start = 4.dp, top = 8.dp, bottom = 2.dp),
   )
 }
 
@@ -765,10 +792,14 @@ internal fun GlassIcon(
   val tint =
     when {
       !enabled -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.34f)
-      active -> MaterialTheme.colorScheme.primary
+      active -> contrastControlContentColor(active = true)
       else -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f)
     }
   AppIconButton(onClick = onClick, enabled = enabled, modifier = Modifier.size(48.dp)) {
+    // A filled square marks the active state; a tint alone is invisible in the neutral themes.
+    if (active && enabled) {
+      Box(Modifier.size(40.dp).background(contrastControlColor(active = true), RectangleShape))
+    }
     Icon(icon, label, modifier = Modifier.size(21.dp), tint = tint)
   }
 }

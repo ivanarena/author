@@ -119,6 +119,7 @@ private fun AppPage(
       if (controller.newNotebookOpen) NewNotebookDialog(controller)
       if (controller.signupRecoveryOpen) SignupRecoveryDialog(controller, onSaveRecoveryKit)
       controller.conflicts.firstOrNull()?.let { ConflictDialog(controller, it) }
+      controller.confirmRequest?.let { ConfirmDialog(controller, it) }
       controller.manuscriptNotebook?.let {
         ManuscriptExportDialog(controller, it, onSaveManuscriptDocx)
       }

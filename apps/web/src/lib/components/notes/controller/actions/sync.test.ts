@@ -85,6 +85,7 @@ function controller(
   overrides: Partial<NotesSyncActionController> = {}
 ): NotesSyncActionController {
   return {
+    sessionGeneration: 0,
     accountDisplayName: '',
     accountProfileImage: '',
     accountEmail: '',
@@ -219,7 +220,7 @@ describe('sync actions', () => {
     expect(model.flushPendingSave).toHaveBeenCalled();
     expect(mocks.runSync).toHaveBeenCalledWith(
       'session-token',
-      model.updateSyncProgress,
+      expect.any(Function),
       {}
     );
     expect(mocks.clearSyncError).toHaveBeenCalled();
@@ -303,6 +304,30 @@ describe('sync actions', () => {
     expect(model.syncNow).toHaveBeenCalled();
   });
 
+  it('does not bring a session back when signed out while validating it', async () => {
+    const model = controller();
+    mocks.validateSession.mockImplementationOnce(async () => {
+      // Sign-out clears the session.
+      model.sessionGeneration += 1;
+      model.hasToken = false;
+      return {
+        user: {
+          username: 'owner',
+          email: null,
+          displayName: null,
+          twoFactorEnabled: false
+        },
+        expiresAt: null
+      };
+    });
+
+    await resumeOnlineSession(model, 'session-token');
+
+    expect(model.hasToken).toBe(false);
+    expect(mocks.setStoredSession).not.toHaveBeenCalled();
+    expect(model.syncNow).not.toHaveBeenCalled();
+  });
+
   it('records remote worker errors and exposes them in controller state', async () => {
     mocks.loadSyncStatus.mockRejectedValueOnce(new Error('Mirror stalled'));
     const model = controller();
@@ -319,6 +344,17 @@ describe('sync actions', () => {
     expect(model.remoteSyncError).toBe('Mirror stalled');
   });
 
+  it('drops sync errors when the session was signed out meanwhile', async () => {
+    const model = controller();
+    mocks.recordSyncError.mockImplementationOnce(async () => {
+      model.sessionGeneration += 1;
+    });
+
+    await handleSyncError(model, new Error('network down'));
+
+    expect(model.refresh).not.toHaveBeenCalled();
+  });
+
   it('turns auth sync errors into a local session expiry', async () => {
     const model = controller();
 
@@ -330,6 +366,20 @@ describe('sync actions', () => {
     );
     expect(model.refresh).toHaveBeenCalled();
     expect(model.expireSession).toHaveBeenCalledWith('Unauthorized');
+  });
+
+  it('ignores a late 401 for the session that was signed out', async () => {
+    const model = controller();
+    mocks.loadSyncStatus.mockImplementationOnce(async () => {
+      // Signed out (and maybe in again) while the request ran.
+      model.sessionGeneration += 1;
+      throw new mocks.AuthError('Unauthorized');
+    });
+
+    await refreshRemoteSyncStatus(model, 'old-token');
+
+    expect(model.expireSession).not.toHaveBeenCalled();
+    expect(mocks.recordSyncError).not.toHaveBeenCalled();
   });
 
   it('updates progress copy and schedules sync timers only when useful', () => {
@@ -453,7 +503,7 @@ describe('sync actions', () => {
 
     expect(mocks.runSync).toHaveBeenCalledWith(
       'session-token',
-      model.updateSyncProgress,
+      expect.any(Function),
       { push: false }
     );
     expect(model.syncMessage).toBe('Server storage limit estimate reached.');

@@ -21,7 +21,8 @@ import {
   activeEncryptionDescriptor,
   decryptionDescriptors,
   fieldHashKey,
-  getEncryptionKeyMaterial
+  getEncryptionKeyMaterial,
+  peekEncryptionKeyMaterial
 } from './encryption-keyring';
 import { normalizeNotebookName } from './note-utils';
 
@@ -138,9 +139,11 @@ export async function encryptText(
   return `${ENCRYPTION_PREFIX}${descriptor.keyId}:${base64UrlEncode(iv)}:${base64UrlEncode(new Uint8Array(encrypted))}`;
 }
 
+// Decrypting reads the key material without creating any (see
+// peekEncryptionKeyMaterial).
 export async function decryptText(
   value: string,
-  keyMaterial = getEncryptionKeyMaterial(),
+  keyMaterial: string | null = peekEncryptionKeyMaterial(),
   context = 'text'
 ): Promise<string> {
   const envelope = encryptedEnvelope(value);
@@ -150,6 +153,7 @@ export async function decryptText(
     }
     return value;
   }
+  if (!keyMaterial) throw new Error(ENCRYPTION_DECRYPT_FAILED_MESSAGE);
 
   for (const descriptor of decryptionDescriptors(keyMaterial, envelope)) {
     try {
@@ -219,7 +223,7 @@ export async function encryptNoteFields<T extends Note>(
 
 export async function decryptNoteFields<T extends Note>(
   note: T,
-  keyMaterial = getEncryptionKeyMaterial()
+  keyMaterial: string | null = peekEncryptionKeyMaterial()
 ): Promise<T> {
   return {
     ...note,
@@ -270,14 +274,14 @@ export async function encryptNotebookFields<T extends Notebook>(
 
 async function decryptNotebookName<T extends Notebook>(
   notebook: T,
-  keyMaterial: string
+  keyMaterial: string | null
 ): Promise<string> {
   return decryptText(notebook.name, keyMaterial, notebookNameContext(notebook));
 }
 
 export async function decryptNotebookFields<T extends Notebook>(
   notebook: T,
-  keyMaterial = getEncryptionKeyMaterial()
+  keyMaterial: string | null = peekEncryptionKeyMaterial()
 ): Promise<T> {
   return {
     ...notebook,

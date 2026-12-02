@@ -1,5 +1,8 @@
 package com.author.ui.theme
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.TweenSpec
 import androidx.compose.animation.core.tween
@@ -12,8 +15,10 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.ExperimentalTextApi
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
@@ -21,6 +26,7 @@ import androidx.compose.ui.text.font.FontVariation
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
 import com.author.R
 
 internal object AppMotion {
@@ -275,6 +281,7 @@ internal fun AppTheme(theme: String, font: String, content: @Composable () -> Un
     }
 
   val family = fontFamily(font)
+  SystemBarAppearance(lightBars = !resolvedTheme.startsWith("dark"))
   CompositionLocalProvider(LocalAppFontFamily provides family) {
     MaterialTheme(
       colorScheme = colors,
@@ -284,3 +291,27 @@ internal fun AppTheme(theme: String, font: String, content: @Composable () -> Un
     )
   }
 }
+
+/**
+ * Edge-to-edge bars are transparent, so their icon colour must follow the app theme rather than the
+ * device's light/dark setting; otherwise a dark app theme on a light device hides the clock.
+ */
+@Composable
+private fun SystemBarAppearance(lightBars: Boolean) {
+  val view = LocalView.current
+  if (view.isInEditMode) return
+  SideEffect {
+    val window = view.context.findActivity()?.window ?: return@SideEffect
+    WindowCompat.getInsetsController(window, view).apply {
+      isAppearanceLightStatusBars = lightBars
+      isAppearanceLightNavigationBars = lightBars
+    }
+  }
+}
+
+private tailrec fun Context.findActivity(): Activity? =
+  when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+  }

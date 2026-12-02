@@ -34,6 +34,19 @@ export function noteNotebookIds(
   return [...new Set(ids.map((id) => id.trim()).filter(Boolean))];
 }
 
+/**
+ * The note's notebooks, without links to notebooks not in `liveNotebookIds`
+ * (deleted, e.g. synced from an older client): a note with only such links
+ * counts as unfiled. Without `liveNotebookIds`, all links.
+ */
+export function liveNoteNotebookIds(
+  note: Pick<Note, 'notebookId' | 'notebookIds'>,
+  liveNotebookIds?: ReadonlySet<string>
+): string[] {
+  const ids = noteNotebookIds(note);
+  return liveNotebookIds ? ids.filter((id) => liveNotebookIds.has(id)) : ids;
+}
+
 export function primaryNotebookId(ids: string[]): string | null {
   return ids[0] ?? null;
 }

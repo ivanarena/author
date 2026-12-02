@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ConfirmDialog from '$lib/components/notes/ConfirmDialog.svelte';
   import ConflictDialog from '$lib/components/notes/ConflictDialog.svelte';
   import ContextMenu from '$lib/components/notes/ContextMenu.svelte';
   import EditorPane from '$lib/components/notes/EditorPane.svelte';
@@ -27,6 +28,8 @@
 />
 
 <main class="app-shell" class:settings-open={controller.settingsOpen}>
+  <!-- Page heading for screen-reader heading navigation. -->
+  <h1 class="sr-only">author</h1>
   <NavigationDock model={controller} />
   <EditorPane model={controller} />
 </main>
@@ -47,4 +50,5 @@
 <NoteHistoryDialog model={controller} />
 <ManuscriptExportDialog model={controller} />
 <ConflictDialog model={controller} />
+<ConfirmDialog model={controller} />
 <NotificationStack model={controller} />

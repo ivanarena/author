@@ -56,6 +56,19 @@ textarea {
   scrollbar-width: none;
 }
 
+/* Fade the clipped end so overflow reads as "more" (EditorPane marks
+   .overflowing). Hover or keyboard focus scrolls it into view, so the fade is
+   dropped then. */
+.editor-meta-strip.overflowing:not(:hover, :focus-visible) {
+  -webkit-mask-image: linear-gradient(to left, transparent, #000 32px);
+  mask-image: linear-gradient(to left, transparent, #000 32px);
+}
+
+.editor-meta-strip:focus-visible {
+  outline: 1px solid var(--line-strong);
+  outline-offset: 2px;
+}
+
 .editor-meta-strip::-webkit-scrollbar {
   width: 0;
   height: 0;
@@ -90,6 +103,31 @@ textarea {
   content: '·';
 }
 
+/* Touch screens cannot hover, and a horizontal swipe changes note, so wrap. */
+@media (hover: none), (max-width: 720px) {
+  .editor-meta-strip {
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    overflow: visible;
+  }
+
+  .editor-meta-strip.overflowing:not(:hover, :focus-visible) {
+    -webkit-mask-image: none;
+    mask-image: none;
+  }
+
+  .editor-meta-strip span + span::before {
+    display: none;
+  }
+
+  /* A long device name in "Synced … by …" must break rather than overflow. */
+  .editor-meta-strip span + span {
+    flex-shrink: 1;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+
 .title-input::placeholder,
 textarea::placeholder {
   color: var(--muted);
@@ -112,9 +150,10 @@ textarea {
   scrollbar-width: none;
 }
 
+/* Wraps instead of shrinking the groups: shrunk grid columns made Zoom out
+   overlap Note actions when the open dock narrowed the editor. */
 .editor-status {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, max-content));
+  display: flex;
   flex-wrap: wrap;
   gap: 10px 16px;
   align-items: center;
@@ -146,7 +185,6 @@ textarea {
   align-items: center;
 }
 
-.tool-detail,
 .zoom-readout {
   min-width: 0;
   color: var(--muted);
@@ -172,7 +210,8 @@ textarea:focus-visible {
   }
 
   .editor-status {
-    grid-template-columns: minmax(0, 1fr);
+    flex-direction: column;
+    align-items: stretch;
   }
 
   .editor-tool-group {

@@ -70,25 +70,30 @@ private fun NotesTopBar(controller: NotesController) {
   Column {
     Surface(color = toolbarColor()) {
       Column {
-        Row(
+        val barModifier =
           Modifier.fillMaxWidth()
             .heightIn(min = if (compactScreen) 56.dp else 64.dp)
-            .padding(horizontal = pageHorizontalPadding(), vertical = 10.dp),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-          GlassIcon(Icons.Outlined.Book, "Notebooks") { controller.navigateTo("notebooks") }
-          NotesSortButton(controller)
-          GlassIcon(
-            Icons.Outlined.Search,
-            "Search notes",
-            active = controller.notesSearchOpen || controller.searchValue.isNotBlank(),
+            .padding(horizontal = pageHorizontalPadding(), vertical = 10.dp)
+        if (controller.noteSelectionMode || controller.selectedNoteIds.isNotEmpty()) {
+          NoteSelectionBar(controller, barModifier)
+        } else
+          Row(
+            barModifier,
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
-            controller.notesSearchOpen = !controller.notesSearchOpen
+            GlassIcon(Icons.Outlined.Book, "Notebooks") { controller.navigateTo("notebooks") }
+            NotesSortButton(controller)
+            GlassIcon(
+              Icons.Outlined.Search,
+              "Search notes",
+              active = controller.notesSearchOpen || controller.searchValue.isNotBlank(),
+            ) {
+              controller.notesSearchOpen = !controller.notesSearchOpen
+            }
+            Box(Modifier.weight(1f))
+            ProfileMenu(controller)
           }
-          Box(Modifier.weight(1f))
-          ProfileMenu(controller)
-        }
         AnimatedVisibility(
           visible = controller.notesSearchOpen,
           enter =
@@ -265,7 +270,7 @@ private fun ProfileModal(controller: NotesController, onDismiss: () -> Unit) {
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
       AppModalTitle("Profile", onDismiss = onDismiss)
       ProfileIdentitySummary(controller)
-      DropdownSectionLabel("Session")
+      ModalSectionLabel("Session")
       if (controller.hasToken) {
         ActionRow(
           icon = Icons.AutoMirrored.Outlined.Logout,
@@ -287,7 +292,7 @@ private fun ProfileModal(controller: NotesController, onDismiss: () -> Unit) {
           },
         )
       }
-      DropdownSectionLabel("Sync")
+      ModalSectionLabel("Sync")
       ActionRow(
         icon = Icons.Outlined.Refresh,
         label = "Sync now",
@@ -296,12 +301,12 @@ private fun ProfileModal(controller: NotesController, onDismiss: () -> Unit) {
         detail = if (controller.hasToken) controller.syncLabel else "Sign in first",
         onClick = { if (!controller.isSyncing) controller.syncNow() },
       )
-      DropdownSectionLabel("Manage")
+      ModalSectionLabel("Manage")
       ActionRow(
         icon = Icons.Outlined.AccountCircle,
         label = "Account",
-        enabled = controller.hasToken,
-        detail = if (controller.hasToken) "Profile, password, devices" else "Sign in first",
+        // Signed out, Account still holds app lock and sign-in, as in Settings and the editor menu.
+        detail = if (controller.hasToken) "Profile, password, devices" else "App lock and sign-in",
         onClick = {
           onDismiss()
           controller.navigateTo("account")
@@ -376,11 +381,12 @@ private fun ProfileIdentitySummary(controller: NotesController) {
 internal fun NotebooksPage(controller: NotesController) {
   Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
     PageHeader(
+      title = "Notebooks",
       leading = {
         GlassIcon(Icons.AutoMirrored.Outlined.ArrowBack, "Back to notes") {
           controller.handleBack()
         }
-      }
+      },
     )
     NotebookSidebar(
       controller = controller,
@@ -394,6 +400,7 @@ internal fun NotebooksPage(controller: NotesController) {
 internal fun AccountPage(controller: NotesController, onPickProfileImage: () -> Unit) {
   Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
     PageHeader(
+      title = "Account",
       leading = {
         GlassIcon(Icons.AutoMirrored.Outlined.ArrowBack, "Back to notes") {
           controller.handleBack()

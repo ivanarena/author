@@ -72,9 +72,13 @@ class ManuscriptExportRecoveryInstrumentedTest {
     val requested = AtomicReference<String?>(null)
     runBlocking(Dispatchers.Main) {
       before.openManuscriptExport(before.notebooks.first { it.id == notebook.id })
-      before.prepareManuscriptDocx { requested.set(it) }
+      before.prepareManuscriptDocx()
     }
-    waitFor { requested.get() != null }
+    waitFor {
+      runBlocking(Dispatchers.Main) { before.takeDocumentRequest() }
+        ?.let { requested.set(it.fileName) }
+      requested.get() != null
+    }
     assertEquals("Poems.docx", requested.get())
 
     // The picker returns to a new controller that never prepared anything.

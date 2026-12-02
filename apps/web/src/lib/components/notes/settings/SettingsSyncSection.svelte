@@ -57,13 +57,19 @@
       {/if}
     </div>
     <div class="sync-overview-card">
-      <span>Pending local changes</span>
-      <strong>{model.pendingSyncCount}</strong>
-      <small>
-        {model.pendingSyncCount === 1
-          ? '1 local change queued'
-          : `${model.pendingSyncCount} local changes queued`}
-      </small>
+      {#if model.hasToken}
+        <span>Pending local changes</span>
+        <strong>{model.pendingSyncCount}</strong>
+        <small>
+          {model.pendingSyncCount === 1
+            ? '1 local change queued'
+            : `${model.pendingSyncCount} local changes queued`}
+        </small>
+      {:else}
+        <span>Local changes</span>
+        <strong>{model.pendingSyncCount}</strong>
+        <small>Saved on this browser. They sync after you sign in.</small>
+      {/if}
     </div>
     <div class="sync-overview-card wide">
       <span>Last sync</span>

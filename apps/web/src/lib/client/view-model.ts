@@ -1,8 +1,12 @@
 import type { LocalNote } from './db';
-import { noteDisplayTitle, noteNotebookIds } from './note-utils';
+import {
+  liveNoteNotebookIds,
+  noteDisplayTitle,
+  noteNotebookIds
+} from './note-utils';
 import type { RemoteSyncState } from '@author/api-types';
 
-export type NoteSort = 'date-desc' | 'az' | 'za';
+export type NoteSort = 'date-desc' | 'created-desc' | 'az' | 'za';
 export type NoteGroupBy = 'smart' | 'month' | 'year' | 'none';
 export type NoteGroup = { label: string; notes: LocalNote[] };
 
@@ -58,12 +62,13 @@ const HEALTHY_SYNC_MESSAGES = new Set([
 export function filterNotesForView(
   notes: LocalNote[],
   trash: LocalNote[],
-  filterId: 'all' | 'favorites' | 'unfiled' | 'trash' | string
+  filterId: 'all' | 'favorites' | 'unfiled' | 'trash' | string,
+  activeNotebookIds?: ReadonlySet<string>
 ): LocalNote[] {
   if (filterId === 'trash') return trash;
 
   return notes.filter((note) => {
-    const notebookIds = noteNotebookIds(note);
+    const notebookIds = liveNoteNotebookIds(note, activeNotebookIds);
     if (filterId === 'all') return true;
     if (filterId === 'favorites') return note.isFavorite;
     if (filterId === 'unfiled') return notebookIds.length === 0;
@@ -95,7 +100,36 @@ export function sortNotes(items: LocalNote[], sort: NoteSort): LocalNote[] {
     return sort === 'az' ? sorted : sorted.reverse();
   }
 
-  return sorted.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  if (sort === 'created-desc') {
+    return sorted.sort(
+      (a, b) =>
+        compareIsoDesc(a.createdAt, b.createdAt) ||
+        compareIsoDesc(a.updatedAt, b.updatedAt)
+    );
+  }
+
+  return sorted.sort((a, b) => compareIsoDesc(a.updatedAt, b.updatedAt));
+}
+
+// Compares instants, not strings: "12:00:00Z" and "12:00:00.100Z" sort
+// wrongly as text because of the differing fraction precision. Date.parse
+// stops at milliseconds, so finer digits (Android writes up to nanoseconds)
+// break ties, matching Android's Instant ordering.
+function compareIsoDesc(a: string, b: string): number {
+  const difference = Date.parse(b) - Date.parse(a);
+  if (Number.isNaN(difference)) return b.localeCompare(a);
+  return difference || subMillisecondNanos(b) - subMillisecondNanos(a);
+}
+
+function subMillisecondNanos(iso: string): number {
+  const fraction = /\.(\d+)/.exec(iso)?.[1] ?? '';
+  return Number(fraction.padEnd(9, '0').slice(3, 9));
+}
+
+// The date a note is ordered and grouped by: its creation date when sorting
+// by creation, otherwise its last update.
+export function noteSortDate(note: LocalNote, sort: NoteSort): string {
+  return sort === 'created-desc' ? note.createdAt : note.updatedAt;
 }
 
 export function groupNotesByDateRange(
@@ -104,11 +138,11 @@ export function groupNotesByDateRange(
   now = new Date()
 ): NoteGroup[] {
   if (!items.length) return [];
-  if (sort !== 'date-desc')
+  if (sort === 'az' || sort === 'za')
     return [{ label: sort === 'az' ? 'A-Z' : 'Z-A', notes: items }];
 
   return groupNotesByLabel(items, (note) =>
-    dateRangeLabel(note.updatedAt, now)
+    dateRangeLabel(noteSortDate(note, sort), now)
   );
 }
 
@@ -121,9 +155,13 @@ export function groupNotes(
   if (!items.length) return [];
   if (groupBy === 'none') return [{ label: '', notes: items }];
   if (groupBy === 'month')
-    return groupNotesByLabel(items, (note) => monthLabel(note.updatedAt));
+    return groupNotesByLabel(items, (note) =>
+      monthLabel(noteSortDate(note, sort))
+    );
   if (groupBy === 'year')
-    return groupNotesByLabel(items, (note) => yearLabel(note.updatedAt));
+    return groupNotesByLabel(items, (note) =>
+      yearLabel(noteSortDate(note, sort))
+    );
   return groupNotesByDateRange(items, sort, now);
 }
 
@@ -147,7 +185,7 @@ export function dateRangeLabel(iso: string, now = new Date()): string {
   const date = new Date(iso);
   const today = startOfDay(now);
   const target = startOfDay(date);
-  const daysAgo = Math.floor((today.getTime() - target.getTime()) / DAY_MS);
+  const daysAgo = calendarDaysBetween(target, today);
 
   if (daysAgo < 0) return 'Future';
   if (daysAgo === 0) return 'Today';
@@ -182,10 +220,7 @@ export function relativeAge(iso: string, now = new Date()): string {
   const date = new Date(iso);
   const today = startOfDay(now);
   const target = startOfDay(date);
-  const daysAgo = Math.max(
-    0,
-    Math.floor((today.getTime() - target.getTime()) / DAY_MS)
-  );
+  const daysAgo = Math.max(0, calendarDaysBetween(target, today));
 
   if (daysAgo === 0) return 'today';
   if (daysAgo === 1) return '1d ago';
@@ -227,10 +262,13 @@ export function notePreview(note: LocalNote): string {
   return note.body.replace(/\s+/g, ' ').trim().slice(0, 96);
 }
 
-export function countNotesByNotebook(items: LocalNote[]): Map<string, number> {
+export function countNotesByNotebook(
+  items: LocalNote[],
+  activeNotebookIds?: ReadonlySet<string>
+): Map<string, number> {
   const counts = new Map<string, number>();
   for (const note of items) {
-    const notebookIds = noteNotebookIds(note);
+    const notebookIds = liveNoteNotebookIds(note, activeNotebookIds);
     if (!notebookIds.length) {
       counts.set('', (counts.get('') ?? 0) + 1);
       continue;
@@ -302,6 +340,12 @@ export function syncIndicatorState(state: SyncIndicatorState): SyncIndicator {
 
   const label = remoteSyncEnabled ? 'All changes synced' : 'All changes saved';
   return syncIndicator('synced', label, syncDetail(syncMessage, label));
+}
+
+// Whole calendar days between two local midnights. Rounding, not flooring:
+// across a daylight-saving change the midnights are 23 or 25 hours apart.
+function calendarDaysBetween(from: Date, to: Date): number {
+  return Math.round((to.getTime() - from.getTime()) / DAY_MS);
 }
 
 function startOfDay(date: Date): Date {

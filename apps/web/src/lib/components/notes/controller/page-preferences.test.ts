@@ -82,6 +82,9 @@ describe('page preference helpers', () => {
     setStoredGroup('month');
     expect(getStoredSort()).toBe('az');
     expect(getStoredGroup()).toBe('month');
+
+    setStoredSort('created-desc');
+    expect(getStoredSort()).toBe('created-desc');
   });
 
   it('persists compact view with explicit string values', () => {

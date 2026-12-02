@@ -4,7 +4,8 @@ import {
   getEncryptionKeyMaterial,
   recoveryKitFileName,
   recoveryKitText,
-  rewrapKeyringForPassword
+  rewrapKeyringForPassword,
+  wrapKeyringForPasswordAndRecovery
 } from '$lib/client/encryption';
 import {
   clearSyncError,
@@ -21,7 +22,7 @@ import {
   enableTotp,
   loadAccount,
   setupTotp,
-  updateAccount
+  updateE2eeKeyring
 } from '$lib/client/api-client';
 import { runSync } from '$lib/client/sync';
 import { passwordMeetsMinimumLength } from '$lib/shared/password-policy';
@@ -54,20 +55,59 @@ export function cancelAccountPasswordEdit(
   controller.accountError = '';
 }
 
+export function startRecoveryKitDownload(
+  controller: NotesAccountActionController
+): void {
+  controller.accountRecoveryEditing = true;
+  controller.recoveryPasswordValue = '';
+  controller.accountError = '';
+  controller.accountMessage = '';
+}
+
+export function cancelRecoveryKitDownload(
+  controller: NotesAccountActionController
+): void {
+  controller.accountRecoveryEditing = false;
+  controller.recoveryPasswordValue = '';
+  controller.accountError = '';
+}
+
+// A new kit replaces the recovery wrap in the account keyring, which the
+// server only accepts with a fresh password proof and the current keyring
+// hash. The kit is downloaded only after that update is accepted, so a kit
+// that cannot unlock the account is never handed out.
 export async function downloadRecoveryKit(
   controller: NotesAccountActionController
 ): Promise<void> {
   const session = getStoredSession();
   if (!session || controller.isAccountBusy) return;
+  const password = controller.recoveryPasswordValue;
+  if (!password.trim()) {
+    controller.accountError = 'Enter your password to create a recovery kit';
+    return;
+  }
   controller.isAccountBusy = true;
   controller.accountError = '';
   controller.accountMessage = '';
   try {
     const account = await loadAccount(session.token);
     const bundle = await createRecoveryBundle(account.e2eeKeyring);
-    if (bundle.e2eeKeyring) {
-      await updateAccount(session.token, { e2eeKeyring: bundle.e2eeKeyring });
-    }
+    // A keyring without a password wrap (older accounts) gets one now, so
+    // the server always checks the password before the kit is handed out.
+    const e2eeKeyring =
+      bundle.e2eeKeyring ??
+      (await wrapKeyringForPasswordAndRecovery(
+        getEncryptionKeyMaterial(),
+        session.user.username,
+        password,
+        bundle.recoveryKit
+      ));
+    await updateE2eeKeyring(
+      session.token,
+      e2eeKeyring,
+      password,
+      account.e2eeKeyring ?? null
+    );
     controller.downloadBlob(
       new Blob([recoveryKitText(bundle.recoveryKit)], {
         type: 'application/json'
@@ -75,6 +115,8 @@ export async function downloadRecoveryKit(
       recoveryKitFileName()
     );
     controller.accountRecoveryCodeValue = bundle.recoveryCode;
+    controller.accountRecoveryEditing = false;
+    controller.recoveryPasswordValue = '';
     controller.accountMessage = 'Recovery kit downloaded. Save the code.';
     controller.notify('success', 'Recovery kit downloaded', 'Save the code.');
   } catch (error) {

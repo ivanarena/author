@@ -44,9 +44,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
@@ -66,21 +68,29 @@ import kotlin.math.floor
 
 @Composable
 internal fun EditorPage(controller: NotesController) {
-  Column(Modifier.fillMaxSize()) {
-    EditorTopBar(controller)
+  // Low (a phone held sideways) and short (that, with the keyboard open) screens get slimmer
+  // toolbars: the width alone would choose the roomy tablet sizes.
+  var pageHeight by remember { mutableIntStateOf(Int.MAX_VALUE) }
+  val pageHeightDp = with(LocalDensity.current) { pageHeight.toDp() }
+  Column(Modifier.fillMaxSize().onSizeChanged { pageHeight = it.height }) {
+    EditorTopBar(controller, lowScreen = pageHeightDp < 480.dp, shortScreen = pageHeightDp < 260.dp)
     EditorPane(controller, Modifier.weight(1f))
   }
 }
 
 @Composable
-private fun EditorTopBar(controller: NotesController) {
+private fun EditorTopBar(controller: NotesController, lowScreen: Boolean, shortScreen: Boolean) {
   val compactScreen = isCompactWindow()
+  val compactBar = compactScreen || lowScreen
   Column {
     Surface(color = toolbarColor()) {
       Row(
         Modifier.fillMaxWidth()
-          .heightIn(min = if (compactScreen) 64.dp else 72.dp)
-          .padding(horizontal = if (compactScreen) 16.dp else 28.dp, vertical = 8.dp),
+          .heightIn(min = if (shortScreen) 48.dp else if (compactBar) 64.dp else 72.dp)
+          .padding(
+            horizontal = if (compactScreen) 16.dp else 28.dp,
+            vertical = if (shortScreen) 0.dp else 8.dp,
+          ),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
       ) {
@@ -111,10 +121,20 @@ private fun EditorPane(controller: NotesController, modifier: Modifier = Modifie
   val text = MaterialTheme.colorScheme.onSurface
   val muted = text.copy(alpha = 0.52f)
   val compactScreen = isCompactWindow()
-  val titleSize =
-    (controller.editorTextSize * (if (compactScreen) 2.38f else 3.62f) * controller.editorZoom).sp
-  val titleLineHeight =
-    (controller.editorTextSize * (if (compactScreen) 2.75f else 3.94f) * controller.editorZoom).sp
+  // The spacing and title size follow the height left for the pane, not just the width: held
+  // sideways, a phone is wide but low (lowPane), and with the keyboard open only ~60dp may be left
+  // (shortPane); the roomy sizes would leave the body no height. Upright phones are unchanged.
+  var paneHeight by remember { mutableIntStateOf(Int.MAX_VALUE) }
+  val paneHeightDp = with(LocalDensity.current) { paneHeight.toDp() }
+  val shortPane = paneHeightDp < 200.dp
+  val lowPane = paneHeightDp < 420.dp
+  // While the body is edited in a short pane, the title steps aside so the body has the room.
+  var bodyFocused by remember { mutableStateOf(false) }
+  val showTitle = !(shortPane && bodyFocused)
+  val titleScale = if (shortPane) 1.5f else if (compactScreen || lowPane) 2.38f else 3.62f
+  val titleLineScale = if (shortPane) 1.8f else if (compactScreen || lowPane) 2.75f else 3.94f
+  val titleSize = (controller.editorTextSize * titleScale * controller.editorZoom).sp
+  val titleLineHeight = (controller.editorTextSize * titleLineScale * controller.editorZoom).sp
   val bodySize = (controller.editorTextSize * controller.editorZoom).sp
   val bodyLineHeight =
     (controller.editorTextSize * controller.editorLineHeight * controller.editorZoom).sp
@@ -142,41 +162,65 @@ private fun EditorPane(controller: NotesController, modifier: Modifier = Modifie
         )
       }
       .testTag("editor-pane")
+      .onSizeChanged { paneHeight = it.height }
       .padding(horizontal = if (compactScreen) 56.dp else 84.dp)
       .padding(
-        top = if (compactScreen) 44.dp else 72.dp,
-        bottom = if (compactScreen) 32.dp else 48.dp,
+        top =
+          when {
+            shortPane -> 4.dp
+            lowPane -> 16.dp
+            compactScreen -> 44.dp
+            else -> 72.dp
+          },
+        bottom =
+          when {
+            shortPane -> 4.dp
+            lowPane -> 12.dp
+            compactScreen -> 32.dp
+            else -> 48.dp
+          },
       ),
     horizontalAlignment = Alignment.CenterHorizontally,
   ) {
     Column(Modifier.fillMaxWidth().weight(1f, fill = true)) {
-      BasicTextField(
-        value = controller.titleValue,
-        onValueChange = { controller.updateEditor("title", it) },
-        readOnly = controller.selectedNote?.trashedAt != null,
-        textStyle =
-          TextStyle(
-            color = text,
-            fontSize = titleSize,
-            fontWeight = FontWeight.SemiBold,
-            lineHeight = titleLineHeight,
-            fontFamily = fontFamily,
-          ),
-        modifier = Modifier.fillMaxWidth().testTag("note-title-field"),
-        decorationBox = { inner ->
-          if (controller.titleValue.isBlank()) {
-            Text(
-              "Title",
-              color = muted.copy(alpha = 0.38f),
+      if (showTitle) {
+        BasicTextField(
+          value = controller.titleValue,
+          onValueChange = { controller.updateEditor("title", it) },
+          readOnly = controller.selectedNote?.trashedAt != null || controller.isLocking,
+          textStyle =
+            TextStyle(
+              color = text,
               fontSize = titleSize,
               fontWeight = FontWeight.SemiBold,
+              lineHeight = titleLineHeight,
               fontFamily = fontFamily,
-            )
-          }
-          inner()
-        },
-      )
-      Spacer(Modifier.height(if (compactScreen) 28.dp else 48.dp))
+            ),
+          modifier = Modifier.fillMaxWidth().testTag("note-title-field"),
+          decorationBox = { inner ->
+            if (controller.titleValue.isBlank()) {
+              Text(
+                "Title",
+                color = muted.copy(alpha = 0.38f),
+                fontSize = titleSize,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = fontFamily,
+              )
+            }
+            inner()
+          },
+        )
+        Spacer(
+          Modifier.height(
+            when {
+              shortPane -> 4.dp
+              lowPane -> 16.dp
+              compactScreen -> 28.dp
+              else -> 48.dp
+            }
+          )
+        )
+      }
       key(controller.selectedNote?.id) {
         var bodyFieldValue by remember { mutableStateOf(TextFieldValue(controller.bodyValue)) }
         var bodyLayoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
@@ -207,6 +251,8 @@ private fun EditorPane(controller: NotesController, modifier: Modifier = Modifie
         ) {
           if (bodyViewportHeight <= 0) return@LaunchedEffect
           val layout = bodyLayoutResult ?: return@LaunchedEffect
+          // Fast input can run this before the new text is laid out; the next layout re-runs it.
+          if (layout.layoutInput.text.text != bodyFieldValue.text) return@LaunchedEffect
           val cursor =
             layout.getCursorRect(
               bodyFieldValue.selection.end.coerceIn(0, bodyFieldValue.text.length)
@@ -230,7 +276,7 @@ private fun EditorPane(controller: NotesController, modifier: Modifier = Modifie
             bodyFieldValue = it
             controller.updateEditor("body", it.text)
           },
-          readOnly = controller.selectedNote?.trashedAt != null,
+          readOnly = controller.selectedNote?.trashedAt != null || controller.isLocking,
           textStyle =
             TextStyle(
               color = text,
@@ -244,6 +290,7 @@ private fun EditorPane(controller: NotesController, modifier: Modifier = Modifie
             Modifier.fillMaxWidth()
               .weight(1f)
               .onSizeChanged { bodyViewportHeight = it.height }
+              .onFocusChanged { bodyFocused = it.hasFocus }
               .verticalScroll(bodyScrollState)
               .testTag("note-body-field"),
           decorationBox = { inner ->
@@ -261,8 +308,18 @@ private fun EditorPane(controller: NotesController, modifier: Modifier = Modifie
         )
       }
     }
-    Spacer(Modifier.height(if (compactScreen) 24.dp else 32.dp))
-    EditorStatusBar(controller, muted)
+    if (!shortPane) {
+      Spacer(
+        Modifier.height(
+          when {
+            lowPane -> 12.dp
+            compactScreen -> 24.dp
+            else -> 32.dp
+          }
+        )
+      )
+      EditorStatusBar(controller, muted)
+    }
   }
 }
 
@@ -291,7 +348,7 @@ private fun EditorMoreMenu(controller: NotesController) {
           leadingIcon = { Icon(Icons.Outlined.Delete, null, modifier = Modifier.size(18.dp)) },
           onClick = {
             open = false
-            controller.deleteNotePermanently(note)
+            controller.requestDeleteNotePermanently(note)
           },
         )
       } else if (note != null) {
@@ -364,7 +421,9 @@ private fun NoteMetadataDialog(
 ) {
   AppModal(onDismissRequest = onDismiss) {
     AppModalTitle("Metadata", onDismiss = onDismiss)
-    val status = syncStatusLabel(note.syncStatus)
+    val status =
+      if (!controller.hasToken && note.syncStatus == "pending") "Saved on device"
+      else syncStatusLabel(note.syncStatus)
     InfoTile("Status", status, "", valueColor = syncStatusColor(status))
     InfoTile("Last synced", lastSyncedLabel(controller, note), "")
     InfoTile("Updated", formatDateTime(note.updatedAt), "")
@@ -375,7 +434,7 @@ private fun NoteMetadataDialog(
 
 private fun lastSyncedLabel(controller: NotesController, note: LocalNote): String =
   note.lastSyncedAt?.let { "${formatDateTime(it)} by ${controller.deviceName(note.deviceId)}" }
-    ?: "Not synced yet"
+    ?: if (controller.hasToken) "Not synced yet" else "Sign in to sync"
 
 @Composable
 private fun EditorStatusBar(controller: NotesController, muted: Color) {

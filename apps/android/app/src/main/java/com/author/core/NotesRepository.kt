@@ -4,6 +4,7 @@ import android.app.KeyguardManager
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
+import androidx.annotation.VisibleForTesting
 import androidx.core.content.edit
 import com.author.BuildConfig
 import com.author.UpdateCheckWorker
@@ -36,6 +37,7 @@ private const val EDITOR_ZOOM_KEY = "author-editor-zoom"
 private const val EDITOR_FONT_KEY = "author-editor-font"
 private const val MANUSCRIPT_EXPORT_KEY = "author-manuscript-export"
 private const val PENDING_MANUSCRIPT_DOCX_KEY = "author-pending-manuscript-docx"
+private const val PENDING_MARKDOWN_EXPORT_KEY = "author-pending-markdown-export"
 private const val EDITOR_TEXT_SIZE_KEY = "author-editor-text-size"
 private const val EDITOR_LINE_HEIGHT_KEY = "author-editor-line-height"
 private const val API_BASE_URL_KEY = "author-api-base-url"
@@ -196,6 +198,28 @@ class NotesRepository(context: Context) : AutoCloseable {
     prefs.edit { putString(PENDING_MANUSCRIPT_DOCX_KEY, json.toString()) }
   }
 
+  /**
+   * Remembers a Markdown export while the file picker is open, so it can finish after the app was
+   * restarted. Only the (non-sensitive) notebook scope is stored; null means all notes.
+   */
+  fun setPendingMarkdownExport(notebookIds: Set<String>?) {
+    val json =
+      JSONObject()
+        .put("all", notebookIds == null)
+        .put("notebookIds", JSONArray(notebookIds.orEmpty()))
+    prefs.edit { putString(PENDING_MARKDOWN_EXPORT_KEY, json.toString()) }
+  }
+
+  /** Returns and clears the pending Markdown export: Pair(true, null) means all notes. */
+  fun takePendingMarkdownExport(): Pair<Boolean, Set<String>?> {
+    val raw = prefs.getString(PENDING_MARKDOWN_EXPORT_KEY, null) ?: return false to null
+    prefs.edit { remove(PENDING_MARKDOWN_EXPORT_KEY) }
+    val stored = runCatching { JSONObject(raw) }.getOrNull() ?: return false to null
+    if (stored.optBoolean("all")) return true to null
+    val ids = stored.optJSONArray("notebookIds") ?: return false to null
+    return true to (0 until ids.length()).map { ids.getString(it) }.toSet()
+  }
+
   /** Returns and clears the pending DOCX export, if any. */
   fun takePendingManuscriptDocx(): Pair<String, ManuscriptOptions>? {
     val raw = prefs.getString(PENDING_MANUSCRIPT_DOCX_KEY, null) ?: return null
@@ -354,12 +378,20 @@ class NotesRepository(context: Context) : AutoCloseable {
       getOrCreateDevice().copy(name = trimmedName.take(80)).also { db.putDevice(it) }
     }
 
+  /**
+   * Tests only: runs before every note text write (createBlankNote, updateNoteContent) with the
+   * title and body about to be written, and may throw (a failed write) or suspend (a slow one).
+   */
+  @VisibleForTesting
+  internal var beforeNoteTextWrite: (suspend (title: String, body: String) -> Unit)? = null
+
   suspend fun createBlankNote(
     title: String = "",
     body: String = "",
     notebookId: String? = null,
   ): LocalNote =
     withContext(Dispatchers.IO) {
+      beforeNoteTextWrite?.invoke(title, body)
       withOpenDatabase {
         val device = getOrCreateDeviceInternal()
         val now = nowIso()
@@ -390,20 +422,30 @@ class NotesRepository(context: Context) : AutoCloseable {
 
   suspend fun updateNoteContent(noteId: String, title: String, body: String): LocalNote? =
     withContext(Dispatchers.IO) {
+      beforeNoteTextWrite?.invoke(title, body)
       withOpenDatabase {
         val note = db.getNote(noteId) ?: return@withOpenDatabase null
         if (note.deletedAt != null) return@withOpenDatabase null
         val device = getOrCreateDeviceInternal()
-        val updated =
-          note.copy(
-            title = title.trim(),
-            body = body,
-            updatedAt = nowIso(),
-            deviceId = device.id,
-            version = note.version + 1,
-            syncStatus = "pending",
-          )
-        db.putNote(crypto.encryptNoteFields(updated))
+        val now = nowIso()
+        val encrypted = crypto.encryptNoteFields(note.copy(title = title.trim(), body = body))
+        // Only the text changes, on the row as it is at commit: a trash or permanent delete that
+        // landed since the read above (or a sync) is kept. Deleted meanwhile: null, and the caller
+        // keeps the text as a new note.
+        val written =
+          db.replaceNoteIf(noteId, unchanged = { it.deletedAt == null }) {
+            it.copy(
+              title = encrypted.title,
+              body = encrypted.body,
+              titleHash = encrypted.titleHash,
+              bodyHash = encrypted.bodyHash,
+              updatedAt = now,
+              deviceId = device.id,
+              version = it.version + 1,
+              syncStatus = "pending",
+            )
+          }
+        if (!written) return@withOpenDatabase null
         db.getNote(noteId)?.let { crypto.decryptNoteFields(it) }
       }
     }
@@ -487,21 +529,25 @@ class NotesRepository(context: Context) : AutoCloseable {
       }
       db
         .allNotes()
-        .filter {
-          it.deletedAt == null && it.trashedAt == null && noteNotebookIds(it).contains(notebookId)
-        }
+        // Trashed notes too: restoring one must not bring back a link to a deleted notebook.
+        .filter { it.deletedAt == null && noteNotebookIds(it).contains(notebookId) }
         .forEach { note ->
-          val ids = noteNotebookIds(note).filter { it != notebookId }
-          db.putNote(
-            note.copy(
+          // On the row as stored at commit: a note deleted (or edited) since the read above
+          // keeps that change.
+          db.replaceNoteIf(
+            note.id,
+            unchanged = { it.deletedAt == null && noteNotebookIds(it).contains(notebookId) },
+          ) {
+            val ids = noteNotebookIds(it).filter { id -> id != notebookId }
+            it.copy(
               notebookIds = ids,
               notebookId = primaryNotebookId(ids),
               updatedAt = now,
               deviceId = device.id,
-              version = note.version + 1,
+              version = it.version + 1,
               syncStatus = "pending",
             )
-          )
+          }
         }
     }
 
@@ -513,31 +559,42 @@ class NotesRepository(context: Context) : AutoCloseable {
     withContext(Dispatchers.IO) {
       val note = db.getNote(noteId) ?: return@withContext null
       if (note.deletedAt != null) return@withContext crypto.decryptNoteFields(note)
-      val currentIds = noteNotebookIds(note)
-      val notebookIds =
-        if (notebookId != null) {
-          if (assigned) {
-            if (currentIds.contains(notebookId)) currentIds else currentIds + notebookId
-          } else {
-            currentIds.filter { it != notebookId }
-          }
-        } else {
-          emptyList()
+      val nextIds = { ids: List<String> ->
+        when {
+          notebookId == null -> emptyList()
+          !assigned -> ids.filter { id -> id != notebookId }
+          notebookId in ids -> ids
+          else -> ids + notebookId
         }
-      if (currentIds == notebookIds) return@withContext crypto.decryptNoteFields(note)
+      }
+      // Nothing to change (judged on the row read here; the write below applies the change to the
+      // row as it is then).
+      val currentIds = noteNotebookIds(note)
+      if (currentIds == nextIds(currentIds)) return@withContext crypto.decryptNoteFields(note)
       val device = getOrCreateDevice()
-      val updated =
-        note.copy(
-          notebookIds = notebookIds,
-          notebookId = primaryNotebookId(notebookIds),
-          updatedAt = nowIso(),
-          deviceId = device.id,
-          version = note.version + 1,
-          syncStatus = "pending",
-        )
-      db.putNote(updated)
-      forgetRecordedNotebookAssignments(noteId, currentIds.filter { it !in notebookIds })
-      crypto.decryptNoteFields(updated)
+      val now = nowIso()
+      // The links are recomputed from the row as stored at commit, so a change that landed since
+      // the read above (new text, a delete) is kept.
+      var updated: LocalNote? = null
+      db.replaceNoteIf(noteId, unchanged = { it.deletedAt == null }) {
+        val notebookIds = nextIds(noteNotebookIds(it))
+        it
+          .copy(
+            notebookIds = notebookIds,
+            notebookId = primaryNotebookId(notebookIds),
+            updatedAt = now,
+            deviceId = device.id,
+            version = it.version + 1,
+            syncStatus = "pending",
+          )
+          .also { next -> updated = next }
+      }
+      val written = updated ?: return@withContext db.getNote(noteId)?.let(crypto::decryptNoteFields)
+      forgetRecordedNotebookAssignments(
+        noteId,
+        currentIds.filter { it !in noteNotebookIds(written) },
+      )
+      crypto.decryptNoteFields(written)
     }
 
   /**
@@ -573,72 +630,113 @@ class NotesRepository(context: Context) : AutoCloseable {
       }
       if (note.isFavorite == isFavorite) return@withContext crypto.decryptNoteFields(note)
       val device = getOrCreateDevice()
-      val updated =
-        note.copy(
-          isFavorite = isFavorite,
-          updatedAt = nowIso(),
-          deviceId = device.id,
-          version = note.version + 1,
-          syncStatus = "pending",
-        )
-      db.putNote(updated)
-      crypto.decryptNoteFields(updated)
+      val now = nowIso()
+      // On the row as stored at commit (see assignNoteToNotebook).
+      var updated: LocalNote? = null
+      db.replaceNoteIf(noteId, unchanged = { it.deletedAt == null && it.trashedAt == null }) {
+        it
+          .copy(
+            isFavorite = isFavorite,
+            updatedAt = now,
+            deviceId = device.id,
+            version = it.version + 1,
+            syncStatus = "pending",
+          )
+          .also { next -> updated = next }
+      }
+      val written = updated ?: return@withContext db.getNote(noteId)?.let(crypto::decryptNoteFields)
+      crypto.decryptNoteFields(written)
     }
 
-  suspend fun moveNoteToTrash(noteId: String) =
+  /** Returns the trashedAt this call wrote (identifies the operation for Undo), or null. */
+  suspend fun moveNoteToTrash(noteId: String): String? =
     withContext(Dispatchers.IO) {
-      val note = db.getNote(noteId) ?: return@withContext
-      if (note.trashedAt != null) return@withContext
       val device = getOrCreateDevice()
       val now = nowIso()
-      db.putNote(
-        note.copy(
-          trashedAt = now,
-          updatedAt = now,
-          deviceId = device.id,
-          version = note.version + 1,
-          syncStatus = "pending",
-        )
-      )
+      // Checked and written in one transaction: of two concurrent calls only one moves the note
+      // and gets a trashedAt to offer for Undo.
+      val trashed =
+        db.replaceNoteIf(noteId, unchanged = { it.trashedAt == null && it.deletedAt == null }) {
+          it.copy(
+            trashedAt = now,
+            updatedAt = now,
+            deviceId = device.id,
+            version = it.version + 1,
+            syncStatus = "pending",
+          )
+        }
+      now.takeIf { trashed }
     }
 
-  suspend fun restoreNote(noteId: String) =
+  /**
+   * Restores a trashed note. With [expectedTrashedAt] (Undo), only the trash operation that set
+   * that timestamp is reversed: a later trash of the same note, e.g. from a sync, is left alone.
+   * Returns whether it restored.
+   */
+  suspend fun restoreNote(noteId: String, expectedTrashedAt: String? = null): Boolean =
     withContext(Dispatchers.IO) {
-      val note = db.getNote(noteId) ?: return@withContext
-      if (note.trashedAt == null) return@withContext
-      val device = getOrCreateDevice()
-      val now = nowIso()
-      db.putNote(
-        note.copy(
-          trashedAt = null,
-          updatedAt = now,
-          deviceId = device.id,
-          version = note.version + 1,
-          syncStatus = "pending",
-        )
-      )
-    }
-
-  suspend fun deleteNotePermanently(noteId: String) =
-    withContext(Dispatchers.IO) {
-      val note = db.getNote(noteId) ?: return@withContext
-      if (note.deletedAt != null) return@withContext
-      if (safeBaseVersion(note.lastSyncedVersion) == 0) {
-        db.deleteNote(noteId)
-        return@withContext
+      val note = db.getNote(noteId) ?: return@withContext false
+      // A permanently deleted note (tombstone) keeps its trashedAt; never revive it.
+      if (note.trashedAt == null || note.deletedAt != null) return@withContext false
+      if (expectedTrashedAt != null && note.trashedAt != expectedTrashedAt) {
+        return@withContext false
       }
       val device = getOrCreateDevice()
       val now = nowIso()
-      db.putNote(
-        note.copy(
-          deletedAt = now,
-          trashedAt = note.trashedAt ?: now,
+      // Compare-and-write on the trash operation itself: restored, deleted or trashed again since
+      // the read above, the note is left alone. Other changes (e.g. a sync acknowledgement) do not
+      // block the restore; the current row is restored.
+      db.replaceNoteIf(
+        noteId,
+        unchanged = { it.deletedAt == null && it.trashedAt == note.trashedAt },
+      ) {
+        // A link to a notebook deleted meanwhile (e.g. by an older client) must not come back; read
+        // in the same transaction, so a notebook deleted just now counts too.
+        val liveNotebookIds =
+          db.allNotebooks().filter { notebook -> notebook.deletedAt == null }.map { it.id }.toSet()
+        val notebookIds = noteNotebookIds(it).filter { id -> id in liveNotebookIds }
+        it.copy(
+          notebookIds = notebookIds,
+          notebookId = primaryNotebookId(notebookIds),
+          trashedAt = null,
           updatedAt = now,
           deviceId = device.id,
-          version = note.version + 1,
+          version = it.version + 1,
           syncStatus = "pending",
         )
-      )
+      }
+    }
+
+  /**
+   * Deletes a note for good. With [expectedTrashedAt] (a confirmed delete from Trash) the check and
+   * the write happen in one transaction: a note restored meanwhile, or trashed again later, is
+   * kept.
+   */
+  suspend fun deleteNotePermanently(noteId: String, expectedTrashedAt: String): Boolean =
+    withContext(Dispatchers.IO) {
+      val note = db.getNote(noteId) ?: return@withContext false
+      val unchanged = { current: LocalNote ->
+        current.deletedAt == null && current.trashedAt == expectedTrashedAt
+      }
+      if (!unchanged(note)) return@withContext false
+      val device = getOrCreateDevice()
+      val now = nowIso()
+      // Whether the server has the note is decided from the row read inside the transaction: a
+      // sync acknowledgement landing meanwhile must get a tombstone, not a silent local removal.
+      db.deleteOrReplaceNoteIf(noteId, unchanged) {
+        if (safeBaseVersion(it.lastSyncedVersion) == 0) {
+          null
+        } else {
+          it.copy(
+            deletedAt = now,
+            trashedAt = it.trashedAt ?: now,
+            updatedAt = now,
+            deviceId = device.id,
+            version = it.version + 1,
+            syncStatus = "pending",
+          )
+        }
+      }
     }
 
   fun loadWorkspaceSnapshot(): Workspace = withOpenDatabase { loadWorkspaceInternal() }
@@ -1101,6 +1199,31 @@ class NotesRepository(context: Context) : AutoCloseable {
 
   suspend fun loadAccount(token: String): AccountResponse =
     withContext(Dispatchers.IO) { syncClient.loadAccount(token) }
+
+  /**
+   * Replaces the account's recovery wrap and returns the new code and kit. The kit is only returned
+   * after the server accepted the keyring, so it always unlocks the account.
+   */
+  suspend fun createReplacementRecoveryKit(
+    token: String,
+    password: String,
+  ): PreparedAccountKeyring =
+    withContext(Dispatchers.IO) {
+      val username = getStoredSession()?.user?.username ?: error("Sign in again first")
+      val keyMaterial =
+        crypto.getStoredEncryptionKeyMaterial() ?: error("Sign in again to unlock encryption")
+      val account = syncClient.loadAccount(token)
+      val prepared = crypto.prepareReplacementRecoveryKit(keyMaterial, username, password)
+      val challenge = syncClient.authChallenge(null, "keyring_update", token)
+      val proof = crypto.authProofFromPassword(password, challenge)
+      syncClient.updateE2eeKeyring(
+        token,
+        prepared.e2eeKeyring,
+        proof.proof,
+        account.e2eeKeyring?.let(::keyringHash),
+      )
+      prepared
+    }
 
   suspend fun recordSyncError(error: Throwable, source: String = "Sync") =
     withContext(Dispatchers.IO) {

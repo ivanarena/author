@@ -4,6 +4,7 @@ import {
   adoptLocalWorkspaceForAccount,
   assignNoteToNotebook,
   assertLocalWorkspaceCanUseAccount,
+  deleteNotebook,
   deleteNotePermanently,
   ensureLocalNotesEncrypted,
   loadNoteSnapshots,
@@ -12,7 +13,8 @@ import {
   prepareLocalWorkspaceForAccount,
   reencryptLocalNotes,
   resetPullCursorRecovery,
-  restoreLatestNoteSnapshot,
+  moveNoteToTrash,
+  restoreNote,
   restoreNoteSnapshot,
   updateNoteContent
 } from './entity-store';
@@ -35,6 +37,10 @@ import { recordDebugLog } from './debug-log';
 vi.mock('./db', () => ({
   clearLocalWorkspace: vi.fn(),
   localDb: {
+    transaction: vi.fn(
+      async (_mode: string, _tables: unknown, run: () => Promise<unknown>) =>
+        await run()
+    ),
     notes: {
       count: vi.fn(),
       get: vi.fn(),
@@ -59,6 +65,9 @@ vi.mock('./db', () => ({
     },
     notebooks: {
       count: vi.fn(),
+      get: vi.fn(),
+      put: vi.fn(),
+      delete: vi.fn(),
       toArray: vi.fn(),
       bulkPut: vi.fn()
     },
@@ -666,42 +675,6 @@ describe('local note recovery snapshots', () => {
     ]);
   });
 
-  it('restores the latest snapshot as a pending local note change', async () => {
-    const snapshot = {
-      ...note,
-      title: 'Recovered title',
-      body: 'Recovered body',
-      snapshotId: 'snapshot-1',
-      savedAt: '2026-05-06T11:00:00.000Z',
-      reason: 'edit' as const
-    };
-    mockNoteSnapshotQuery([snapshot]);
-
-    await expect(restoreLatestNoteSnapshot(note.id)).resolves.toMatchObject({
-      id: note.id,
-      title: 'Recovered title',
-      body: 'Recovered body',
-      version: note.version + 1,
-      syncStatus: 'pending'
-    });
-
-    expect(localDb.noteSnapshots.put).toHaveBeenCalledWith(
-      expect.objectContaining({
-        id: note.id,
-        title: note.title,
-        body: note.body,
-        reason: 'restore'
-      })
-    );
-    expect(localDb.notes.put).toHaveBeenCalledWith(
-      expect.objectContaining({
-        title: 'Recovered title',
-        body: 'Recovered body',
-        syncStatus: 'pending'
-      })
-    );
-  });
-
   it('restores a selected snapshot as a pending local note change', async () => {
     const snapshot = {
       ...note,
@@ -853,5 +826,185 @@ describe('local-only deletes', () => {
         lastSyncedVersion: 2
       })
     );
+  });
+});
+
+describe('trash undo', () => {
+  const trashedAt = '2026-05-06T11:00:00.000Z';
+
+  it('returns the trashedAt it wrote', async () => {
+    await expect(moveNoteToTrash(note.id)).resolves.toBe(
+      '2026-05-06T12:00:00.000Z'
+    );
+  });
+
+  it('restores only the trash operation it was given', async () => {
+    vi.mocked(localDb.notes.get).mockResolvedValue({ ...note, trashedAt });
+    vi.mocked(localDb.notebooks.toArray).mockResolvedValue([]);
+
+    await expect(
+      restoreNote(note.id, '2026-05-06T10:00:00.000Z')
+    ).resolves.toBe(false);
+    expect(localDb.notes.put).not.toHaveBeenCalled();
+
+    await expect(restoreNote(note.id, trashedAt)).resolves.toBe(true);
+    expect(localDb.notes.put).toHaveBeenCalledWith(
+      expect.objectContaining({ id: note.id, trashedAt: null })
+    );
+  });
+
+  it('drops links to deleted notebooks when restoring', async () => {
+    vi.mocked(localDb.notes.get).mockResolvedValue({
+      ...note,
+      trashedAt,
+      notebookIds: ['gone', 'live'],
+      notebookId: 'gone'
+    });
+    vi.mocked(localDb.notebooks.toArray).mockResolvedValue([
+      { id: 'live', deletedAt: null },
+      { id: 'gone', deletedAt: '2026-05-06T11:30:00.000Z' }
+    ] as never);
+
+    await restoreNote(note.id, trashedAt);
+
+    expect(localDb.notes.put).toHaveBeenCalledWith(
+      expect.objectContaining({ notebookIds: ['live'], notebookId: 'live' })
+    );
+  });
+
+  it('keeps a note restored or trashed again while a delete was being confirmed', async () => {
+    vi.mocked(localDb.notes.get).mockResolvedValueOnce({
+      ...note,
+      trashedAt: null
+    });
+    await expect(
+      deleteNotePermanently(note.id, { expectedTrashedAt: trashedAt })
+    ).resolves.toBe(false);
+
+    vi.mocked(localDb.notes.get).mockResolvedValueOnce({
+      ...note,
+      trashedAt: '2026-05-06T11:59:00.000Z'
+    });
+    await expect(
+      deleteNotePermanently(note.id, { expectedTrashedAt: trashedAt })
+    ).resolves.toBe(false);
+
+    expect(localDb.notes.delete).not.toHaveBeenCalled();
+    expect(localDb.notes.put).not.toHaveBeenCalled();
+  });
+
+  it('leaves the note alone if it was restored or trashed again meanwhile', async () => {
+    vi.mocked(localDb.notes.get)
+      .mockResolvedValueOnce({ ...note, trashedAt })
+      .mockResolvedValueOnce({
+        ...note,
+        trashedAt: '2026-05-06T11:59:00.000Z'
+      });
+
+    await expect(restoreNote(note.id, trashedAt)).resolves.toBe(false);
+    expect(localDb.notes.put).not.toHaveBeenCalled();
+  });
+
+  it('still restores after an unrelated change such as a sync acknowledgement', async () => {
+    vi.mocked(localDb.notebooks.toArray).mockResolvedValue([]);
+    vi.mocked(localDb.notes.get)
+      .mockResolvedValueOnce({ ...note, trashedAt })
+      .mockResolvedValueOnce({
+        ...note,
+        trashedAt,
+        version: note.version + 1,
+        syncStatus: 'synced'
+      });
+
+    await expect(restoreNote(note.id, trashedAt)).resolves.toBe(true);
+    expect(localDb.notes.put).toHaveBeenCalledWith(
+      expect.objectContaining({ trashedAt: null, version: note.version + 2 })
+    );
+  });
+
+  it('keeps a trash that lands while an edit is being prepared', async () => {
+    const trashedMeanwhile = { ...note, trashedAt };
+    vi.mocked(localDb.notes.get)
+      .mockResolvedValueOnce(note)
+      .mockResolvedValueOnce(trashedMeanwhile);
+
+    const updated = await updateNoteContent(note.id, 'New title', 'New body');
+
+    expect(updated).toMatchObject({
+      title: 'New title',
+      body: 'New body',
+      trashedAt
+    });
+    expect(localDb.notes.put).toHaveBeenCalledWith(
+      expect.objectContaining({ trashedAt })
+    );
+  });
+
+  it('keeps the version it overwrites in history when another tab saved first', async () => {
+    const otherTab = {
+      ...note,
+      title: 'Other tab title',
+      body: 'Other tab body',
+      version: note.version + 1,
+      updatedAt: '2026-05-06T11:30:00.000Z'
+    };
+    vi.mocked(localDb.notes.get)
+      .mockResolvedValueOnce(note)
+      .mockResolvedValueOnce(otherTab);
+
+    await updateNoteContent(note.id, 'This tab', 'This tab body');
+
+    expect(localDb.noteSnapshots.put).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: 'Other tab title',
+        body: 'Other tab body',
+        reason: 'edit'
+      })
+    );
+  });
+
+  it('does not bring back a note deleted while it was being filed', async () => {
+    vi.mocked(localDb.notes.get)
+      .mockResolvedValueOnce(note)
+      .mockResolvedValueOnce({ ...note, trashedAt, deletedAt: trashedAt });
+
+    await assignNoteToNotebook(note.id, 'book-1', true);
+
+    expect(localDb.notes.put).not.toHaveBeenCalled();
+  });
+});
+
+describe('notebook deletion', () => {
+  it('unlinks the notebook from trashed notes too', async () => {
+    vi.mocked(localDb.notebooks.get).mockResolvedValue({
+      id: 'book-1',
+      name: 'Book',
+      createdAt: '2026-05-01T00:00:00.000Z',
+      updatedAt: '2026-05-01T00:00:00.000Z',
+      deletedAt: null,
+      deviceId: 'device-1',
+      version: 1,
+      syncStatus: 'synced',
+      lastSyncedVersion: 1,
+      lastSyncedAt: '2026-05-01T00:00:00.000Z'
+    } as never);
+    vi.mocked(localDb.notes.toArray).mockResolvedValue([
+      {
+        ...note,
+        notebookIds: ['book-1'],
+        notebookId: 'book-1',
+        trashedAt: '2026-05-06T11:00:00.000Z'
+      }
+    ]);
+
+    await deleteNotebook('book-1');
+
+    expect(localDb.notes.bulkPut).toHaveBeenCalledWith([
+      expect.objectContaining({
+        id: note.id,
+        notebookIds: [],
+        notebookId: null
+      })
+    ]);
   });
 });

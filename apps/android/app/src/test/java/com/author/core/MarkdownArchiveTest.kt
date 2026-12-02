@@ -85,6 +85,120 @@ class MarkdownArchiveTest {
   }
 
   @Test
+  fun markdownBackupRestoresBodiesExactly() {
+    val bodies =
+      listOf(
+        "  First indented line\n\nLast line with spaces  \n\n",
+        "",
+        "\n\nstarts with blank lines",
+        "# archive-note",
+        "# archive-note\n\nalready has a heading",
+        "windows\r\nline endings\r\n",
+      )
+    for (body in bodies) {
+      val note = archiveNote("archive-note", emptyList()).copy(body = body)
+      val content = markdownNoteContent(note, note.title)
+      assertTrue(content.contains("author_format: 2"))
+      assertEquals(body, parseMarkdownNote(content, "archive-note.md").body)
+    }
+  }
+
+  @Test
+  fun markdownBackupRestoresTitlesWithLineBreaksAndEmptyTitles() {
+    for (title in
+      listOf(
+        "First line\nsecond line",
+        "Unicode\u2028line\u2029separators",
+        "\u0085",
+        "",
+        "Quote \" and \\ slash",
+      )) {
+      val note = archiveNote("archive-note", emptyList()).copy(title = title, body = "Body  \r\n")
+      val parsed =
+        parseMarkdownNote(markdownNoteContent(note, title.ifEmpty { "Untitled" }), "a.md")
+      assertEquals(title, parsed.title)
+      assertEquals("Body  \r\n", parsed.body)
+    }
+  }
+
+  @Test
+  fun markdownBackupKeepsABlankNoteImportableAsUntitled() {
+    val note = archiveNote("archive-note", emptyList()).copy(title = "", body = "")
+    val parsed = parseMarkdownNote(markdownNoteContent(note, "Untitled"), "a.md")
+    assertEquals("Untitled", parsed.title)
+    assertEquals("", parsed.body)
+  }
+
+  @Test
+  fun extractedAuthorBackupTakesNotebooksFromItsMetadataNotItsFolders() {
+    val note = archiveNote("field-note", listOf("field"))
+    // As exported: the folder is the file-safe copy of the name.
+    val content = markdownNoteContent(note, note.title, listOf("Field notes"))
+    val parsed =
+      parseNotesMarkdownImportFiles(
+        listOf(markdownFile("Export/Field-notes/Field-day.md", content))
+      )
+    assertEquals(emptyList<ParsedImportNotebook>(), parsed.notebooks)
+    assertEquals(listOf("Field notes"), parsed.notes.single().sourceNotebookNames)
+  }
+
+  @Test
+  fun blankNotebookFieldStillTakesNotebooksFromFolders() {
+    val parsed =
+      parseNotesMarkdownImportFiles(
+        listOf(
+          markdownFile(
+            "Selected/Poetry/Poem.md",
+            "---\ntitle: \"Poem\"\nauthor_notebooks:\n---\n\nLines",
+          ),
+          markdownFile("Selected/Other.md", "Other"),
+        )
+      )
+    assertEquals(listOf("Poetry"), parsed.notebooks.map { it.name })
+    assertEquals(listOf("Poetry"), parsed.notes.first().sourceNotebookNames)
+  }
+
+  @Test
+  fun backupConvertedToWindowsLineEndingsKeepsBodyWhitespace() {
+    val body = "  indented\n\nlast line  \n\n"
+    val note = archiveNote("archive-note", emptyList()).copy(title = "Aurora", body = body)
+    val converted = markdownNoteContent(note, note.title).replace("\n", "\r\n")
+    val parsed = parseMarkdownNote(converted, "Aurora.md")
+    assertEquals("Aurora", parsed.title)
+    assertEquals(body.replace("\n", "\r\n"), parsed.body)
+  }
+
+  @Test
+  fun notebookListWithoutNamesStillTakesNotebooksFromFolders() {
+    val parsed =
+      parseNotesMarkdownImportFiles(
+        listOf(
+          markdownFile(
+            "Root/First/a.md",
+            "---\ntitle: \"A\"\nauthor_notebooks: \"[null, 42]\"\n---\n\nText",
+          ),
+          markdownFile("Root/Second/b.md", "B"),
+        )
+      )
+    assertEquals(listOf("First"), parsed.notes.first().sourceNotebookNames)
+  }
+
+  @Test
+  fun titleOnlyBackupWithoutFinalLineBreakImports() {
+    val note = archiveNote("archive-note", emptyList()).copy(title = "Only a title", body = "")
+    val trimmed = markdownNoteContent(note, note.title).removeSuffix("\n")
+    val parsed = parseMarkdownNote(trimmed, "a.md")
+    assertEquals("Only a title", parsed.title)
+    assertEquals("", parsed.body)
+  }
+
+  @Test
+  fun markdownImportKeepsLegacyBackupRules() {
+    val legacy = "---\ntitle: \"Aurora\"\n---\n\n# Aurora\n\nold body  \n"
+    assertEquals("old body", parseMarkdownNote(legacy, "Aurora.md").body)
+  }
+
+  @Test
   fun markdownExportCanBeLimitedToSelectedNotebooks() {
     val ideas = archiveNote("ideas-note", listOf("ideas"))
     val shared = archiveNote("shared-note", listOf("work", "ideas"))

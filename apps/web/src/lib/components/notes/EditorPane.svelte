@@ -1,6 +1,13 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
-  import { History, Redo2, Undo2, ZoomIn, ZoomOut } from '@lucide/svelte';
+  import {
+    Ellipsis,
+    History,
+    Redo2,
+    Undo2,
+    ZoomIn,
+    ZoomOut
+  } from '@lucide/svelte';
   import type { EditorPaneModel } from './controller/page-controller.svelte.js';
   import { noteSwipeDirection } from './note-navigation';
 
@@ -10,17 +17,53 @@
   let wheelGestureLocked = false;
   let wheelResetTimer: ReturnType<typeof setTimeout> | null = null;
 
-  function revealMetadata(event: PointerEvent) {
+  function revealMetadata(event: Event) {
     const strip = event.currentTarget as HTMLElement;
     if (strip.scrollWidth <= strip.clientWidth) return;
     strip.scrollTo({ left: strip.scrollWidth, behavior: 'smooth' });
   }
 
-  function resetMetadataScroll(event: PointerEvent) {
+  function resetMetadataScroll(event: Event) {
     (event.currentTarget as HTMLElement).scrollTo({
       left: 0,
       behavior: 'smooth'
     });
+  }
+
+  // Marks a clipped strip so the end fade only appears when there is more,
+  // and makes it a Tab stop only then, so keyboard users can scroll it.
+  function trackOverflow(node: HTMLElement) {
+    const update = () => {
+      const overflowing = node.scrollWidth > node.clientWidth + 1;
+      node.classList.toggle('overflowing', overflowing);
+      if (overflowing) node.tabIndex = 0;
+      else node.removeAttribute('tabindex');
+    };
+    const observer = new ResizeObserver(update);
+    observer.observe(node);
+    const mutations = new MutationObserver(update);
+    mutations.observe(node, {
+      childList: true,
+      subtree: true,
+      characterData: true
+    });
+    update();
+    return {
+      destroy() {
+        observer.disconnect();
+        mutations.disconnect();
+      }
+    };
+  }
+
+  // Opens the note menu from the toolbar, anchored to the button (keyboard
+  // activation has no pointer position).
+  function openNoteActions(event: MouseEvent) {
+    event.stopPropagation();
+    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    model.openEditorContext(
+      new MouseEvent('contextmenu', { clientX: rect.left, clientY: rect.top })
+    );
   }
 
   function startNoteSwipe(event: PointerEvent) {
@@ -104,6 +147,9 @@
       aria-label="Note metadata"
       onpointerenter={revealMetadata}
       onpointerleave={resetMetadataScroll}
+      onfocus={revealMetadata}
+      onblur={resetMetadataScroll}
+      use:trackOverflow
     >
       {#each model.editorMetadataRows as row}
         <span class:sync-ok={row.label === 'Status' && row.value === 'Synced'}
@@ -117,7 +163,7 @@
       bind:this={model.titleInput}
       bind:value={model.titleValue}
       placeholder="Title"
-      readonly={Boolean(model.selectedNote?.trashedAt)}
+      readonly={Boolean(model.selectedNote?.trashedAt) || model.isLocking}
       spellcheck="true"
       onkeydown={model.handleTitleKeydown}
       oninput={(event) => model.handleEditorInput(event, 'title')}
@@ -127,7 +173,7 @@
       bind:this={model.bodyTextarea}
       bind:value={model.bodyValue}
       placeholder="Body"
-      readonly={Boolean(model.selectedNote?.trashedAt)}
+      readonly={Boolean(model.selectedNote?.trashedAt) || model.isLocking}
       spellcheck="true"
       oninput={(event) => model.handleEditorInput(event, 'body')}
     ></textarea>
@@ -164,6 +210,16 @@
             onclick={model.openNoteHistory}
           >
             <History size={14} strokeWidth={1.8} />
+          </button>
+          <button
+            class="icon-button mini"
+            title="Note actions"
+            aria-label="Note actions"
+            aria-haspopup="menu"
+            disabled={!model.selectedNote}
+            onclick={openNoteActions}
+          >
+            <Ellipsis size={14} strokeWidth={1.8} />
           </button>
         </div>
       </div>

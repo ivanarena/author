@@ -15,12 +15,14 @@
   --panel-soft-transparent: #ffffff;
   --scrim: rgba(255, 255, 255, 0.84);
   --text: #202020;
-  --muted: #707070;
+  /* Darkest of the light-theme backgrounds it sits on is a selected row
+     (--active over a tinted panel); #707070 fell to about 4.2:1 there. */
+  --muted: #676767;
   --line: rgba(32, 32, 32, 0.07);
   --line-strong: rgba(32, 32, 32, 0.14);
   --accent: #4f4f4f;
   --danger: #4f4f4f;
-  --status-ok: #1f8f4d;
+  --status-ok: #1a7f43; /* 5:1 on white; #1f8f4d was 4.1:1 */
   --status-info: #2f6f9f;
   --status-warn: #936b17;
   --status-error: #c9362f;

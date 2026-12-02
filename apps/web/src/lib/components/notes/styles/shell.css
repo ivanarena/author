@@ -129,6 +129,12 @@
   opacity: 1;
   pointer-events: auto;
   transform: translateX(0);
+  /* Visible at once when opening, so keyboard focus can move into the menu;
+     closing still fades before hiding (base rule). */
+  transition:
+    opacity var(--motion-slow) var(--motion-ease),
+    transform var(--motion-slow) var(--motion-ease),
+    visibility 0s;
 }
 
 .profile-card-header {
@@ -454,10 +460,7 @@ aside {
 
 .sort-menu {
   position: relative;
-  grid-column: 3;
-  grid-row: 2;
   justify-self: end;
-  margin-left: 0;
 }
 
 .notes-toolbar {
@@ -466,12 +469,6 @@ aside {
   gap: var(--space-2);
   align-items: center;
   min-width: 0;
-}
-
-.notes-toolbar .sort-menu {
-  grid-column: auto;
-  grid-row: auto;
-  justify-self: end;
 }
 
 .notes-toolbar .search-row {
@@ -483,8 +480,8 @@ aside {
   grid-template-columns: auto minmax(0, 1fr) auto;
   gap: 7px;
   align-items: center;
-  width: 148px;
-  min-width: 148px;
+  width: 176px;
+  min-width: 176px;
   height: var(--control-height);
   border: 0;
   padding: 0 10px;
@@ -522,6 +519,8 @@ aside {
   display: grid;
   gap: 6px;
   width: 216px;
+  max-height: var(--sort-popover-max, none);
+  overflow-y: auto;
   border: 0;
   border-radius: var(--radius-lg);
   padding: 10px;

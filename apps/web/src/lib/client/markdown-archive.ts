@@ -50,9 +50,7 @@ export async function parseNotesMarkdownImportFiles(
   }
   const relativePaths = markdownFiles.map((file) => filePath(file));
   const strippedPaths = stripCommonLeadingDirectories(relativePaths);
-  const notebookNames = [
-    ...new Set(strippedPaths.flatMap((path) => parentSegments(path)))
-  ];
+  const notebookNames = new Set<string>();
 
   const notes: ParsedImportPayload['notes'] = [];
   let totalBytes = 0;
@@ -69,18 +67,23 @@ export async function parseNotesMarkdownImportFiles(
       throw new Error('Markdown import is too large. Choose a smaller folder.');
     }
     const parsed = parseMarkdownNote(content, file.name);
+    // An author backup lists its notebooks exactly; its folder names are
+    // only a file-safe copy ("Field notes" in "Field-notes") and would add a
+    // second notebook. Other Markdown gets its notebooks from its folders.
+    const folderNames = hasAuthorNotebooks(content) ? [] : parentSegments(path);
+    for (const name of folderNames) notebookNames.add(name);
 
     notes.push({
       ...parsed,
       sourceNotebookIds: [],
       sourceNotebookNames: [
-        ...new Set([...parsed.sourceNotebookNames, ...parentSegments(path)])
+        ...new Set([...parsed.sourceNotebookNames, ...folderNames])
       ]
     });
   }
 
   return {
-    notebooks: notebookNames.map((name) => ({
+    notebooks: [...notebookNames].map((name) => ({
       sourceId: null,
       name,
       createdAt: null,
@@ -103,6 +106,23 @@ function assertMarkdownFileWithinLimit(
   }
 }
 
+// A valid notebook list (even an empty one, for an unfiled note) from an
+// author backup; a blank or broken field does not count.
+function hasAuthorNotebooks(content: string): boolean {
+  const value = splitFrontmatter(content).frontmatter.get('author_notebooks');
+  if (value === undefined) return false;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    // Every entry a name (an empty list: an unfiled note).
+    return (
+      Array.isArray(parsed) &&
+      parsed.every((name) => typeof name === 'string' && name.trim() !== '')
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function parseMarkdownNote(
   content: string,
   fallbackFileName = 'Untitled.md'
@@ -112,11 +132,20 @@ export function parseMarkdownNote(
     frontmatterString(frontmatter, 'title') ||
     deriveTitle(body) ||
     titleFromFileName(fallbackFileName);
+  const exactBody = exactArchiveBody(frontmatter, content, title);
+  // A note saved blank keeps its display title ("Untitled"): import skips
+  // notes with neither title nor body, and the backup must not lose it.
+  const exactTitle = exactArchiveTitle(frontmatter);
 
   return {
     sourceId: frontmatterString(frontmatter, 'author_id'),
-    title,
-    body: stripGeneratedHeading(body, title),
+    title:
+      exactBody !== null &&
+      exactTitle !== null &&
+      (exactTitle.trim() || exactBody.trim())
+        ? exactTitle
+        : title,
+    body: exactBody ?? stripGeneratedHeading(body, title),
     sourceNotebookIds: [],
     sourceNotebookNames: parseNotebookNames(
       frontmatterString(frontmatter, 'author_notebooks')
@@ -168,16 +197,82 @@ export function buildNotesMarkdownArchive(
   };
 }
 
+// Format 2 keeps the body byte for byte: the heading is always generated and
+// is the only thing removed on import, so leading/trailing whitespace and a
+// body that itself starts with "# Title" survive a backup and restore. Files
+// without author_format (older backups, other apps) use the legacy rules.
+const ARCHIVE_FORMAT = '2';
+
+function generatedHeading(title: string): string {
+  return `\n# ${title}\n\n`;
+}
+
+// The frontmatter and heading need a one-line title; the exact title (which
+// may contain line breaks) is stored JSON-encoded in author_title.
+function singleLineTitle(title: string): string {
+  return title.replace(/\s*[\r\n\u0085\u2028\u2029]+\s*/g, ' ').trim();
+}
+
+function exactArchiveTitle(frontmatter: Map<string, string>): string | null {
+  const encoded = frontmatter.get('author_title');
+  if (encoded === undefined) return null;
+  try {
+    const title: unknown = JSON.parse(encoded);
+    return typeof title === 'string' ? title : null;
+  } catch {
+    return null;
+  }
+}
+
+// Reads the body from the file as written, without the line-ending
+// normalization used for the frontmatter, so CRLF inside a note survives.
+function exactArchiveBody(
+  frontmatter: Map<string, string>,
+  content: string,
+  title: string
+): string | null {
+  if (frontmatterString(frontmatter, 'author_format') !== ARCHIVE_FORMAT) {
+    return null;
+  }
+  // The file as written uses \n; one converted to Windows line endings,
+  // \r\n around the body too.
+  const newline = content.startsWith(`${FRONTMATTER_DELIMITER}\r\n`)
+    ? '\r\n'
+    : '\n';
+  const opening = `${FRONTMATTER_DELIMITER}${newline}`;
+  const closing = `${newline}${FRONTMATTER_DELIMITER}${newline}`;
+  const closingIndex = content.indexOf(
+    closing,
+    opening.length - newline.length
+  );
+  if (!content.startsWith(opening) || closingIndex === -1) return null;
+  const body = content.slice(closingIndex + closing.length);
+  const heading = generatedHeading(title).replaceAll('\n', newline);
+  // The export always adds a final line break after the body; a file
+  // without it (edited by hand) is not an exact backup.
+  if (
+    !body.startsWith(heading) ||
+    body.length < heading.length + newline.length ||
+    !body.endsWith(newline)
+  ) {
+    return null;
+  }
+  return body.slice(heading.length, -newline.length);
+}
+
 export function markdownNoteContent(
   note: Note,
-  title: string,
+  displayTitle: string,
   notebookNames: string[] = []
 ): string {
-  const body = bodyWithHeading(note.body, title);
-
+  // A title of only line breaks has no one-line form: a blank heading would
+  // not be recognised on import (the exact title is in author_title).
+  const title = singleLineTitle(displayTitle) || 'Untitled';
   return [
     FRONTMATTER_DELIMITER,
     `title: "${escapeYamlString(title)}"`,
+    `author_format: ${ARCHIVE_FORMAT}`,
+    `author_title: "${escapeYamlString(JSON.stringify(note.title))}"`,
     `author_id: "${escapeYamlString(note.id)}"`,
     `author_notebooks: "${escapeYamlString(JSON.stringify(notebookNames))}"`,
     `created_at: ${formatPortableDate(note.createdAt)}`,
@@ -185,11 +280,10 @@ export function markdownNoteContent(
     `trashed_at: ${note.trashedAt ?? ''}`,
     `favorite: ${note.isFavorite ? 'true' : 'false'}`,
     'tags: ',
-    FRONTMATTER_DELIMITER,
-    '',
-    body.trimEnd(),
-    ''
-  ].join('\n');
+    FRONTMATTER_DELIMITER
+  ]
+    .join('\n')
+    .concat('\n', generatedHeading(title), note.body, '\n');
 }
 
 export function createZipBlob(
@@ -374,7 +468,9 @@ function parseSimpleYaml(source: string): Map<string, string> {
   const values = new Map<string, string>();
 
   for (const line of source.split('\n')) {
-    const match = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(line);
+    // [^\n], not ".": a value may contain U+2028/U+2029, which "." does
+    // not match.
+    const match = /^([A-Za-z0-9_-]+):\s*([^\n]*)$/.exec(line);
     if (!match) continue;
     values.set(match[1], unquoteYamlString(match[2].trim()));
   }
@@ -430,19 +526,6 @@ function stripGeneratedHeading(body: string, title: string): string {
   return body
     .replace(new RegExp(`^\\s*#\\s+${escapedTitle}\\s*\\n+`, 'i'), '')
     .trim();
-}
-
-function bodyWithHeading(body: string, title: string): string {
-  const trimmed = body.trim();
-  if (!title.trim()) return trimmed;
-  if (
-    new RegExp(`^#\\s+${escapeRegExp(title.trim())}\\s*(?:\\n|$)`, 'i').test(
-      trimmed
-    )
-  ) {
-    return trimmed;
-  }
-  return trimmed ? `# ${title}\n\n${trimmed}` : `# ${title}`;
 }
 
 function filePath(file: MarkdownImportFile): string {

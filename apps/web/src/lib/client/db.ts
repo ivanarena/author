@@ -55,6 +55,12 @@ export interface LocalEditorRecovery {
   title: string;
   body: string;
   savedAt: string;
+  // For a draft (noteId null): which draft, so its first save can claim the
+  // record even when newer text is already in it.
+  draftKey?: string;
+  // Which input wrote it, so a save clears only the copy of the text it
+  // stored, never a newer copy that happens to have the same text.
+  inputKey?: string;
 }
 
 export class NotesLocalDatabase extends Dexie {

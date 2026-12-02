@@ -25,6 +25,14 @@
             <span>{notification.message}</span>
           {/if}
         </div>
+        {#if notification.actionLabel}
+          <button
+            class="notification-action"
+            type="button"
+            onclick={() => model.runNotificationAction(notification.id)}
+            >{notification.actionLabel}</button
+          >
+        {/if}
         <button
           class="icon-button mini"
           type="button"

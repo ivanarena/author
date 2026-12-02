@@ -65,6 +65,101 @@ describe('Markdown archive import and export', () => {
     expect(parsed.notes.map((note) => note.title)).not.toContain('Readme');
   });
 
+  it("takes an extracted author backup's notebooks from its metadata, not its folder names", async () => {
+    const archive = buildNotesMarkdownArchive(
+      [
+        note({
+          id: 'note-1',
+          title: 'Field day',
+          body: 'Observations',
+          notebookIds: ['field'],
+          notebookId: 'field'
+        })
+      ],
+      [notebook({ id: 'field', name: 'Field notes' })],
+      '2026-04-30T10:00:00.000Z'
+    );
+    const parsed = await parseNotesMarkdownImportFiles(
+      archive.files.map((file) => ({
+        name: file.path.split('/').at(-1) ?? file.path,
+        webkitRelativePath: `${archive.rootName}/${file.path}`,
+        text: async () => file.content
+      }))
+    );
+
+    // The folder is the file-safe "Field-notes"; no second notebook from it.
+    expect(archive.files[0].path).toContain('Field-notes/');
+    expect(parsed.notebooks).toEqual([]);
+    expect(parsed.notes[0].sourceNotebookNames).toEqual(['Field notes']);
+  });
+
+  it('still takes notebooks from folders when the notebook field is blank', async () => {
+    const parsed = await parseNotesMarkdownImportFiles([
+      {
+        name: 'Poem.md',
+        webkitRelativePath: 'Selected/Poetry/Poem.md',
+        text: async () => '---\ntitle: "Poem"\nauthor_notebooks:\n---\n\nLines'
+      },
+      {
+        name: 'Other.md',
+        webkitRelativePath: 'Selected/Other.md',
+        text: async () => 'Other'
+      }
+    ]);
+
+    expect(parsed.notebooks.map((notebook) => notebook.name)).toEqual([
+      'Poetry'
+    ]);
+    expect(parsed.notes[0].sourceNotebookNames).toEqual(['Poetry']);
+  });
+
+  it('takes notebooks from folders when the notebook list has no names', async () => {
+    const parsed = await parseNotesMarkdownImportFiles([
+      {
+        name: 'a.md',
+        webkitRelativePath: 'Root/First/a.md',
+        text: async () =>
+          '---\ntitle: "A"\nauthor_notebooks: "[null, 42]"\n---\n\nText'
+      },
+      {
+        name: 'b.md',
+        webkitRelativePath: 'Root/Second/b.md',
+        text: async () => 'B'
+      }
+    ]);
+
+    expect(parsed.notes[0].sourceNotebookNames).toEqual(['First']);
+  });
+
+  it('imports a title-only backup whose final line break was removed', () => {
+    const archive = buildNotesMarkdownArchive(
+      [note({ id: 'note-1', title: 'Only a title', body: '' })],
+      [],
+      '2026-04-30T10:00:00.000Z'
+    );
+    const trimmed = archive.files[0].content.replace(/\n$/, '');
+
+    const parsed = parseMarkdownNote(trimmed);
+
+    expect(parsed.title).toBe('Only a title');
+    expect(parsed.body).toBe('');
+  });
+
+  it('keeps body whitespace of a backup converted to Windows line endings', () => {
+    const body = '  indented\n\nlast line  \n\n';
+    const archive = buildNotesMarkdownArchive(
+      [note({ id: 'note-1', title: 'Aurora', body })],
+      [],
+      '2026-04-30T10:00:00.000Z'
+    );
+    const converted = archive.files[0].content.replaceAll('\n', '\r\n');
+
+    const parsed = parseMarkdownNote(converted);
+
+    expect(parsed.title).toBe('Aurora');
+    expect(parsed.body).toBe(body.replaceAll('\n', '\r\n'));
+  });
+
   it('falls back to folder paths and file names without frontmatter', async () => {
     const parsed = await parseNotesMarkdownImportFiles([
       markdownFile('Export/Ideas/Loose-note.md', 'First line\nsecond'),
@@ -203,8 +298,93 @@ describe('Markdown archive import and export', () => {
       isFavorite: true,
       trashedAt: '2026-04-30T09:00:00.000Z'
     });
+    expect(archive.files[0].content).toContain('author_format: 2');
     expect(archive.files[0].content).toContain('\n# Aurora\n\n');
-    expect(archive.files[1].content.match(/^# Aurora/gm)).toHaveLength(1);
+    // The heading is always generated, so a body that starts with the same
+    // heading keeps it and comes back unchanged.
+    expect(archive.files[1].content.match(/^# Aurora/gm)).toHaveLength(2);
+    expect(parseMarkdownNote(archive.files[1].content).body).toBe(
+      '# Aurora\n\nalready has a heading'
+    );
+  });
+
+  it('restores note bodies exactly, including surrounding whitespace', () => {
+    const bodies = [
+      '  First indented line\n\nLast line with spaces  \n\n',
+      '',
+      '\n\nstarts with blank lines',
+      '# Aurora',
+      'trailing newline\n',
+      'windows\r\nline endings\r\n'
+    ];
+    for (const body of bodies) {
+      const archive = buildNotesMarkdownArchive(
+        [note({ id: 'note-1', title: 'Aurora', body })],
+        [],
+        '2026-04-30T10:00:00.000Z'
+      );
+      expect(parseMarkdownNote(archive.files[0].content).body).toBe(body);
+    }
+  });
+
+  it('restores titles with line breaks and empty titles exactly', () => {
+    for (const title of [
+      'First line\nsecond line',
+      'Unicode\u2028line\u2029separators',
+      '\u0085',
+      '',
+      'Quote " and \\ slash'
+    ]) {
+      const archive = buildNotesMarkdownArchive(
+        [note({ id: 'note-1', title, body: 'Body  \r\n' })],
+        [],
+        '2026-04-30T10:00:00.000Z'
+      );
+      const parsed = parseMarkdownNote(archive.files[0].content);
+      expect(parsed.title).toBe(title);
+      expect(parsed.body).toBe('Body  \r\n');
+    }
+  });
+
+  it('restores a title of only a line break with an indented CRLF body', () => {
+    const body = '  indented\r\nsecond line\r\n';
+    const archive = buildNotesMarkdownArchive(
+      [note({ id: 'note-1', title: '\u0085', body })],
+      [],
+      '2026-04-30T10:00:00.000Z'
+    );
+    const parsed = parseMarkdownNote(archive.files[0].content);
+    expect(parsed.title).toBe('\u0085');
+    expect(parsed.body).toBe(body);
+  });
+
+  it('keeps a blank note importable as Untitled', () => {
+    const archive = buildNotesMarkdownArchive(
+      [note({ id: 'note-1', title: '', body: '' })],
+      [],
+      '2026-04-30T10:00:00.000Z'
+    );
+    const parsed = parseMarkdownNote(archive.files[0].content);
+    expect(parsed.title).toBe('Untitled');
+    expect(parsed.body).toBe('');
+  });
+
+  it('keeps importing older backups without author_format', () => {
+    const legacy = [
+      '---',
+      'title: "Aurora"',
+      'author_id: "note-1"',
+      '---',
+      '',
+      '# Aurora',
+      '',
+      'old body  ',
+      ''
+    ].join('\n');
+    expect(parseMarkdownNote(legacy)).toMatchObject({
+      title: 'Aurora',
+      body: 'old body'
+    });
   });
 
   it('creates a readable zip archive containing Markdown paths', () => {

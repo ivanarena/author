@@ -89,19 +89,6 @@ textarea::-webkit-scrollbar {
   transition: background-color var(--motion-fast) var(--motion-ease);
 }
 
-.nav-row::before {
-  position: absolute;
-  top: 10px;
-  bottom: 10px;
-  left: 0;
-  width: 2px;
-  background: var(--text);
-  content: '';
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity var(--motion-fast) var(--motion-ease);
-}
-
 .nav-row.active {
   border-color: transparent;
   background: var(--hover);
@@ -111,7 +98,7 @@ textarea::-webkit-scrollbar {
 .nav-separator {
   height: 1px;
   margin: 4px 12px;
-  background: var(--border);
+  background: var(--line);
   opacity: 0.72;
 }
 
@@ -398,6 +385,12 @@ textarea::-webkit-scrollbar {
   white-space: nowrap;
 }
 
+/* Each date group is its own list (role="list"); rows lay out as before. */
+.note-group {
+  display: flex;
+  flex-direction: column;
+}
+
 .date-range {
   padding: 14px 14px 8px;
   color: var(--muted);
@@ -410,6 +403,9 @@ textarea::-webkit-scrollbar {
 .note-row {
   position: relative;
   display: grid;
+  /* With an explicit min-height, a long list would otherwise shrink rows
+     below their content (the flex column scrolls instead). */
+  flex-shrink: 0;
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
   min-height: 116px;
@@ -421,21 +417,11 @@ textarea::-webkit-scrollbar {
     transform var(--motion-medium) var(--motion-ease);
 }
 
-.note-row::after {
-  content: none;
-}
-
 .note-row:hover,
 .note-row:focus-within {
   border-color: transparent;
   background: var(--hover);
   color: var(--text);
-}
-
-.note-row.active::after,
-.note-row:hover::after,
-.note-row:focus-within::after {
-  opacity: 0;
 }
 
 .note-row.active {
@@ -444,16 +430,23 @@ textarea::-webkit-scrollbar {
   color: var(--text);
 }
 
+/* Outlined so a selected note never looks like the open (active) one. */
 .note-row.selected {
   background: var(--active);
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
 }
 
+/* The checkbox sits on the title line rather than the middle of the row. */
 .note-select-cell {
   z-index: 1;
   display: grid;
   align-self: stretch;
   width: 42px;
-  place-items: center;
+  place-items: start center;
+  /* note-main is centred in the row (2px) + its 18px padding + half the
+     title line minus half the checkbox. */
+  padding-top: 21px;
   padding-left: 4px;
   cursor: pointer;
 }
@@ -608,8 +601,8 @@ textarea::-webkit-scrollbar {
   opacity: 1;
 }
 
-.compact {
-  gap: 0;
+.row-more {
+  display: none;
 }
 
 .compact .date-range {
@@ -627,6 +620,7 @@ textarea::-webkit-scrollbar {
 }
 
 .compact .note-select-cell {
+  place-items: center;
   padding-top: 0;
 }
 

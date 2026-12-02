@@ -25,24 +25,30 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.Login
 import androidx.compose.material.icons.outlined.AccountCircle
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Book
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Devices
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Email
 import androidx.compose.material.icons.outlined.ExpandMore
-import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.Gavel
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.NewReleases
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Remove
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Upload
+import androidx.compose.material.icons.outlined.ViewAgenda
 import androidx.compose.material.icons.outlined.ZoomIn
 import androidx.compose.material.icons.outlined.ZoomOut
 import androidx.compose.material3.Icon
@@ -103,14 +109,22 @@ internal fun SettingsPage(
   Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
     Column(Modifier.fillMaxSize()) {
       PageHeader(
+        title =
+          when {
+            showingMenu -> "Settings"
+            compactScreen -> settingsSectionTitle(section)
+            // Wide layout shows the section list beside the content, so name both.
+            else -> "Settings · ${settingsSectionTitle(section)}"
+          },
         leading = {
           GlassIcon(Icons.AutoMirrored.Outlined.ArrowBack, "Back") { controller.handleBack() }
-        }
+        },
       )
       if (compactScreen) {
         if (showingMenu) {
           SettingsSectionSelector(
             controller = controller,
+            highlightActive = false,
             modifier =
               Modifier.fillMaxSize()
                 .verticalScroll(rememberScrollState())
@@ -141,7 +155,12 @@ internal fun SettingsPage(
 }
 
 @Composable
-private fun SettingsSectionSelector(controller: NotesController, modifier: Modifier = Modifier) {
+private fun SettingsSectionSelector(
+  controller: NotesController,
+  modifier: Modifier = Modifier,
+  // On phones the menu is its own page, so no section is "current" while it is shown.
+  highlightActive: Boolean = true,
+) {
   val systemDark = isSystemInDarkTheme()
   val resolvedTheme = resolveThemeChoice(controller.theme, systemDark)
   val sections =
@@ -176,7 +195,7 @@ private fun SettingsSectionSelector(controller: NotesController, modifier: Modif
         section.icon,
         section.label,
         section.subtitle,
-        active = activeSettingsSection(controller.settingsSection) == section.id,
+        active = highlightActive && activeSettingsSection(controller.settingsSection) == section.id,
         syncStatus = section.syncStatus,
       ) {
         controller.openSettingsSection(section.id)
@@ -236,6 +255,15 @@ private fun SettingsNavRow(
     )
   }
 }
+
+private fun settingsSectionTitle(section: String): String =
+  when (section) {
+    "account" -> "Account"
+    "sync" -> "Sync"
+    "data" -> "Data"
+    "about" -> "About"
+    else -> "Appearance"
+  }
 
 private fun activeSettingsSection(section: String): String =
   if (section == "menu") "account" else section
@@ -341,6 +369,9 @@ internal fun AccountSettings(
         }
         AccountMenuRow(Icons.Outlined.Lock, "Change password", "Requires current password") {
           controller.openAccountPanel("password")
+        }
+        AccountMenuRow(Icons.Outlined.Security, "Recovery kit", "Create a new kit and code") {
+          controller.openAccountPanel("recovery")
         }
         AccountMenuRow(
           Icons.Outlined.Settings,
@@ -464,6 +495,7 @@ private fun AccountDetailPanel(
       "device" -> DeviceNameSettings(controller)
       "trusted-devices" -> TrustedDevicesSettings(controller)
       "password" -> PasswordSettingsPanel(controller)
+      "recovery" -> RecoveryKitPanel(controller)
       "totp" -> TotpSettingsPanel(controller)
       "delete" -> DeleteAccountPanel(controller)
     }
@@ -522,6 +554,7 @@ private fun accountPanelTitle(panel: String): String =
     "device" -> "This device"
     "trusted-devices" -> "Trusted devices"
     "password" -> "Change password"
+    "recovery" -> "Recovery kit"
     "totp" -> "Authenticator 2FA"
     "delete" -> "Delete account"
     else -> "Account"
@@ -534,6 +567,7 @@ private fun accountPanelDetail(controller: NotesController, panel: String): Stri
     "device" -> controller.currentDeviceName.ifBlank { "Android device" }
     "trusted-devices" -> trustedDeviceCountLabel(controller.accountTrustedDevices.size)
     "password" -> "Requires current password"
+    "recovery" -> "A new kit and code; kits saved earlier keep working"
     "totp" -> if (controller.accountTwoFactorEnabled) "Enabled" else "Disabled"
     "delete" -> "Permanent account removal"
     else -> "Account"
@@ -673,6 +707,29 @@ private fun PasswordSettingsPanel(controller: NotesController) {
 }
 
 @Composable
+private fun RecoveryKitPanel(controller: NotesController) {
+  PasswordField(controller.recoveryPasswordValue, "Current password") {
+    controller.recoveryPasswordValue = it
+    controller.accountError = ""
+  }
+  if (controller.accountError.isNotBlank()) {
+    Text(
+      controller.accountError,
+      color = MaterialTheme.colorScheme.error,
+      fontSize = AppTextSize.Label,
+    )
+  }
+  ActionRow(
+    Icons.Outlined.Check,
+    if (controller.isRecoveryKitBusy) "Creating recovery kit…" else "Create recovery kit",
+    enabled = !controller.isRecoveryKitBusy,
+  ) {
+    controller.createReplacementRecoveryKit()
+  }
+  ActionRow(Icons.Outlined.Close, "Cancel") { controller.closeAccountPanel() }
+}
+
+@Composable
 private fun TotpSettingsPanel(controller: NotesController) {
   if (!controller.accountTwoFactorEnabled) {
     TotpQrCode(controller.accountTotpUrl)
@@ -723,14 +780,22 @@ private fun SyncSettings(controller: NotesController) {
   LaunchedEffect(controller) { controller.refreshRepairDiagnostics() }
 
   Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-    SettingsChoiceGroup("Status") {
+    SettingsChoiceGroup("Overview") {
       SyncStatusTile(controller)
-      InfoTile(
-        "Pending local changes",
-        controller.pendingSyncCount.toString(),
-        pendingSyncDetail(controller.pendingSyncCount),
-        valueColor = syncStatusColor(if (controller.pendingSyncCount > 0) "Pending" else "Saved"),
-      )
+      if (controller.hasToken) {
+        InfoTile(
+          "Pending local changes",
+          controller.pendingSyncCount.toString(),
+          pendingSyncDetail(controller.pendingSyncCount),
+          valueColor = syncStatusColor(if (controller.pendingSyncCount > 0) "Pending" else "Saved"),
+        )
+      } else {
+        InfoTile(
+          "Local changes",
+          controller.pendingSyncCount.toString(),
+          "Saved on this device. They sync after you sign in.",
+        )
+      }
       InfoTile("Last sync", controller.lastSyncPassTitle, controller.lastSyncPassDetail)
       if (controller.remoteSyncEnabled || controller.remoteSyncError.isNotBlank()) {
         InfoTile(
@@ -816,7 +881,7 @@ private fun AboutSettings(controller: NotesController) {
         controller.checkForUpdates()
       }
       ActionRow(
-        Icons.Outlined.Info,
+        Icons.Outlined.NewReleases,
         "Release notes",
         detail = "See what's new in the latest release",
       ) {
@@ -824,14 +889,14 @@ private fun AboutSettings(controller: NotesController) {
       }
     }
     SettingsChoiceGroup("Open source") {
-      ActionRow(Icons.Outlined.Info, "Source code", detail = "GitHub repository") {
+      ActionRow(Icons.Outlined.Code, "Source code", detail = "GitHub repository") {
         runCatching { uriHandler.openUri(SOURCE_URL) }
       }
-      ActionRow(Icons.Outlined.Info, "MIT License", detail = "author project license") {
+      ActionRow(Icons.Outlined.Gavel, "MIT License", detail = "author project license") {
         runCatching { uriHandler.openUri(LICENSE_URL) }
       }
       ActionRow(
-        Icons.Outlined.Info,
+        Icons.Outlined.Description,
         "Third-party notices",
         detail = "Dependency licenses and attributions",
       ) {
@@ -904,8 +969,9 @@ private fun troubleshootingPanelDetail(controller: NotesController, panel: Strin
 
 @Composable
 private fun SyncStatusTile(controller: NotesController) {
+  // Same padding and type scale as InfoTile, which it sits next to.
   GlassPanel(Modifier.fillMaxWidth()) {
-    Column(Modifier.padding(10.dp)) {
+    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
       Text(
         "Status",
         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.52f),
@@ -917,7 +983,15 @@ private fun SyncStatusTile(controller: NotesController) {
         horizontalArrangement = Arrangement.spacedBy(6.dp),
       ) {
         SyncActivityIndicator(controller.isSyncing)
-        SyncStatusText(controller.syncLabel, modifier = Modifier.weight(1f), maxLines = 2)
+        Text(
+          controller.syncLabel.ifBlank { " " },
+          modifier = Modifier.weight(1f),
+          color = syncStatusColor(controller.syncLabel),
+          fontSize = AppTextSize.Body,
+          fontWeight = FontWeight.SemiBold,
+          maxLines = 2,
+          overflow = TextOverflow.Ellipsis,
+        )
       }
       if (controller.syncDetail.isNotBlank()) {
         Text(
@@ -1106,7 +1180,7 @@ private fun ExportNotebookDialog(
       },
     )
     if (activeNotebooks.isNotEmpty()) {
-      DropdownSectionLabel("Selected notebooks")
+      ModalSectionLabel("Selected notebooks")
       activeNotebooks.forEach { notebook ->
         val selected = notebook.id in selectedNotebookIds
         ActionRow(
@@ -1142,30 +1216,22 @@ private fun ExportNotebookDialog(
 
 @Composable
 private fun AppearanceSettings(controller: NotesController) {
-  val systemDark = isSystemInDarkTheme()
-  val resolvedTheme = resolveThemeChoice(controller.theme, systemDark)
   Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    // Light/dark is chosen in the theme list below; a separate dark-mode toggle duplicated it.
     ActionRow(
-      Icons.Outlined.FolderOpen,
+      Icons.Outlined.ViewAgenda,
       "Compact notes",
-      detail = if (controller.compactView) "Enabled" else "Disabled",
+      detail = if (controller.compactView) "On" else "Off",
     ) {
       controller.toggleCompactView()
     }
-    ActionRow(
-      if (resolvedTheme.startsWith("dark")) Icons.Outlined.LightMode else Icons.Outlined.DarkMode,
-      if (resolvedTheme.startsWith("dark")) "Light mode" else "Dark mode",
-      detail = themeChoiceLabel(controller.theme),
-    ) {
-      controller.toggleTheme(systemDark)
-    }
     ThemePicker(controller)
     FontDropdown(controller)
-    SettingsStepper("Text size", "${controller.editorTextSize.toInt()}sp") {
-      GlassIcon(Icons.Outlined.ZoomOut, "Smaller text", enabled = controller.editorTextSize > 14f) {
+    SettingsStepper("Text size", controller.editorTextSize.toInt().toString()) {
+      GlassIcon(Icons.Outlined.Remove, "Smaller text", enabled = controller.editorTextSize > 14f) {
         controller.adjustEditorTextSize(-1f)
       }
-      GlassIcon(Icons.Outlined.ZoomIn, "Larger text", enabled = controller.editorTextSize < 22f) {
+      GlassIcon(Icons.Outlined.Add, "Larger text", enabled = controller.editorTextSize < 22f) {
         controller.adjustEditorTextSize(1f)
       }
     }
@@ -1174,17 +1240,13 @@ private fun AppearanceSettings(controller: NotesController) {
       String.format(Locale.ROOT, "%.2f", controller.editorLineHeight),
     ) {
       GlassIcon(
-        Icons.Outlined.ZoomOut,
+        Icons.Outlined.Remove,
         "Tighter lines",
         enabled = controller.editorLineHeight > 1.35f,
       ) {
         controller.adjustEditorLineHeight(-0.05f)
       }
-      GlassIcon(
-        Icons.Outlined.ZoomIn,
-        "Looser lines",
-        enabled = controller.editorLineHeight < 2.1f,
-      ) {
+      GlassIcon(Icons.Outlined.Add, "Looser lines", enabled = controller.editorLineHeight < 2.1f) {
         controller.adjustEditorLineHeight(0.05f)
       }
     }
@@ -1261,7 +1323,8 @@ private fun ThemeChoiceRow(choice: ThemeChoice, active: Boolean, onClick: () -> 
 
 @Composable
 private fun ThemeSwatch(theme: String) {
-  val borderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.62f)
+  // Strong enough that the near-white "Light" swatch reads against a light background.
+  val borderColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.34f)
   Surface(
     modifier = Modifier.size(18.dp),
     shape = RectangleShape,

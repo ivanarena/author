@@ -33,7 +33,6 @@ vi.mock('../page-preferences', () => ({
 }));
 
 import {
-  changeSort,
   closeAccountMenu,
   closeAccountMenuOnBlur,
   closeMenusOnBlur,
@@ -199,12 +198,6 @@ describe('ui actions', () => {
 
   it('persists sort, group, density, and editor appearance preferences', () => {
     const model = controller();
-
-    changeSort(model, {
-      currentTarget: { value: 'az' }
-    } as unknown as Event);
-    expect(model.noteSort).toBe('az');
-    expect(mocks.setStoredSort).toHaveBeenCalledWith('az');
 
     setNoteSort(model, 'za');
     expect(model.noteSort).toBe('za');

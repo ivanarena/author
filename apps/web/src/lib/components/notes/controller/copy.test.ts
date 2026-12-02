@@ -130,6 +130,20 @@ describe('notes controller copy helpers', () => {
       syncStatus: 'synced',
       lastSyncedAt: '2026-05-12T10:30:00.000Z'
     });
+    expect(metadataRowsForNote(note(), 2, 'Laptop', false).slice(0, 2)).toEqual(
+      [
+        { label: 'Status', value: 'Saved on device' },
+        { label: 'Last synced', value: 'Sign in to sync' }
+      ]
+    );
+    expect(
+      editorMetadataRowsForNote(note(), 'Laptop', false).map((row) => row.value)
+    ).toEqual([
+      'Saved on device',
+      `Updated ${formatSyncPassTime(note().updatedAt)}`,
+      `Created ${formatSyncPassTime(note().createdAt)}`
+    ]);
+
     expect(editorMetadataRowsForNote(syncedNote, 'Phone')).toEqual([
       { label: 'Status', value: 'Synced' },
       {

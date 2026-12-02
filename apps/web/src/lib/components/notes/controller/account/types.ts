@@ -31,6 +31,8 @@ export interface NotesAccountActionController {
   accountRecoveryCodeValue: string;
   accountProfileEditing: boolean;
   accountPasswordEditing: boolean;
+  accountRecoveryEditing: boolean;
+  recoveryPasswordValue: string;
   accountTotpEditing: boolean;
   accountTotpSecret: string;
   accountTotpUrl: string;
@@ -50,6 +52,7 @@ export interface NotesAccountActionController {
   devices: Device[];
   hasToken: boolean;
   isAccountBusy: boolean;
+  isLocking: boolean;
   isLoggingIn: boolean;
   isSyncing: boolean;
   lastSyncPass: LastSyncPass;
@@ -68,7 +71,10 @@ export interface NotesAccountActionController {
   syncActivityDetail: string;
   syncMessage: string;
 
+  // Incremented whenever the session is cleared; work tied to it stops.
+  sessionGeneration: number;
   clearLocalSession: (options?: ClearLocalSessionOptions) => void;
+  flushPendingSaveOrThrow: () => Promise<void>;
   clearSensitiveWorkspace: () => void;
   downloadBlob: (blob: Blob, fileName: string) => void;
   flushPendingSave: () => Promise<void>;

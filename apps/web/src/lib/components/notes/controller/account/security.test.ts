@@ -21,7 +21,9 @@ const mocks = vi.hoisted(() => ({
   runSync: vi.fn(),
   setStoredSession: vi.fn(),
   setupTotp: vi.fn(),
-  updateAccount: vi.fn()
+  updateAccount: vi.fn(),
+  updateE2eeKeyring: vi.fn(),
+  wrapKeyringForPasswordAndRecovery: vi.fn()
 }));
 
 vi.mock('$lib/client/encryption', () => ({
@@ -31,7 +33,8 @@ vi.mock('$lib/client/encryption', () => ({
   prepareEncryptionPassword: mocks.prepareEncryptionPassword,
   recoveryKitFileName: mocks.recoveryKitFileName,
   recoveryKitText: mocks.recoveryKitText,
-  rewrapKeyringForPassword: mocks.rewrapKeyringForPassword
+  rewrapKeyringForPassword: mocks.rewrapKeyringForPassword,
+  wrapKeyringForPasswordAndRecovery: mocks.wrapKeyringForPasswordAndRecovery
 }));
 
 vi.mock('$lib/client/store', () => ({
@@ -51,7 +54,8 @@ vi.mock('$lib/client/api-client', () => ({
   loadAccount: mocks.loadAccount,
   logout: mocks.logout,
   setupTotp: mocks.setupTotp,
-  updateAccount: mocks.updateAccount
+  updateAccount: mocks.updateAccount,
+  updateE2eeKeyring: mocks.updateE2eeKeyring
 }));
 
 vi.mock('$lib/client/sync', () => ({
@@ -73,6 +77,8 @@ function controller(
     accountMessage: '',
     accountRecoveryCodeValue: '',
     accountPasswordEditing: false,
+    accountRecoveryEditing: false,
+    recoveryPasswordValue: '',
     accountProfileEditing: false,
     accountTotpCodeValue: '',
     accountTotpEditing: false,
@@ -95,6 +101,7 @@ function controller(
     devices: [],
     hasToken: false,
     isAccountBusy: false,
+    isLocking: false,
     isLoggingIn: false,
     isSyncing: false,
     lastSyncPass: {
@@ -118,6 +125,8 @@ function controller(
     syncActivityLabel: '',
     syncMessage: '',
     clearLocalSession: vi.fn(),
+    flushPendingSaveOrThrow: vi.fn(async () => undefined),
+    sessionGeneration: 0,
     clearSensitiveWorkspace: vi.fn(),
     flushPendingSave: vi.fn(),
     notify: vi.fn(),
@@ -292,15 +301,67 @@ describe('account security actions', () => {
     const model = controller({ downloadBlob });
 
     await downloadRecoveryKit(model);
+    expect(model.accountError).toBe(
+      'Enter your password to create a recovery kit'
+    );
+    expect(downloadBlob).not.toHaveBeenCalled();
+
+    model.recoveryPasswordValue = 'current password';
+    await downloadRecoveryKit(model);
 
     expect(mocks.createRecoveryBundle).toHaveBeenCalledWith('old-wrapped');
-    expect(mocks.updateAccount).toHaveBeenCalledWith('session-token', {
-      e2eeKeyring: 'wrapped-with-recovery'
-    });
+    expect(mocks.updateE2eeKeyring).toHaveBeenCalledWith(
+      'session-token',
+      'wrapped-with-recovery',
+      'current password',
+      'old-wrapped'
+    );
+    expect(mocks.updateAccount).not.toHaveBeenCalled();
+    expect(model.recoveryPasswordValue).toBe('');
     expect(downloadBlob).toHaveBeenCalledWith(
       expect.any(Blob),
       'author-recovery-kit.json'
     );
     expect(model.accountRecoveryCodeValue).toBe('author-recovery-v1-code');
+  });
+
+  it('adds a password wrap before handing out a kit for an older keyring', async () => {
+    mocks.getStoredSession.mockReturnValue({
+      token: 'session-token',
+      user: {
+        username: 'owner',
+        email: null,
+        displayName: null,
+        twoFactorEnabled: false
+      },
+      expiresAt: null
+    });
+    mocks.createRecoveryBundle.mockResolvedValue({
+      recoveryCode: 'author-recovery-v1-code',
+      recoveryKit: { type: 'author-recovery-kit' }
+    });
+    mocks.getEncryptionKeyMaterial.mockReturnValue('key-material');
+    mocks.wrapKeyringForPasswordAndRecovery.mockResolvedValue(
+      'wrapped-with-password'
+    );
+    const downloadBlob = vi.fn();
+    const model = controller({ downloadBlob });
+    model.recoveryPasswordValue = 'current password';
+
+    await downloadRecoveryKit(model);
+
+    expect(mocks.wrapKeyringForPasswordAndRecovery).toHaveBeenCalledWith(
+      'key-material',
+      'owner',
+      'current password',
+      { type: 'author-recovery-kit' }
+    );
+    expect(mocks.updateE2eeKeyring).toHaveBeenCalledWith(
+      'session-token',
+      'wrapped-with-password',
+      'current password',
+      'old-wrapped'
+    );
+    expect(downloadBlob).toHaveBeenCalled();
   });
 });

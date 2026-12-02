@@ -17,6 +17,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
@@ -64,6 +65,58 @@ class NotesRepositorySyncInstrumentedTest {
     repository = NotesRepository(context)
 
     assertEquals(firstDevice, repository.getOrCreateDevice())
+  }
+
+  @Test
+  fun undoRestoresOnlyItsOwnTrashOperation() = runBlocking {
+    val note = repository.createBlankNote("Trash me", "Body")
+    val firstTrash = repository.moveNoteToTrash(note.id)!!
+    assertTrue(repository.restoreNote(note.id, firstTrash))
+    // Trashed again (another operation): the first Undo must not reverse it.
+    val secondTrash = repository.moveNoteToTrash(note.id)!!
+    assertFalse(repository.restoreNote(note.id, firstTrash))
+    assertEquals(
+      secondTrash,
+      repository.loadWorkspaceSnapshot().trash.single { it.id == note.id }.trashedAt,
+    )
+  }
+
+  @Test
+  fun onlyOneTrashCallClaimsTheTrashOperation() = runBlocking {
+    val note = repository.createBlankNote("Trash once", "Body")
+    val results =
+      listOf(
+          async(Dispatchers.IO) { repository.moveNoteToTrash(note.id) },
+          async(Dispatchers.IO) { repository.moveNoteToTrash(note.id) },
+        )
+        .awaitAll()
+    assertEquals(1, results.count { it != null })
+  }
+
+  @Test
+  fun confirmedDeleteKeepsANoteRestoredOrTrashedAgainMeanwhile() = runBlocking {
+    val note = repository.createBlankNote("Keep me", "Body")
+    val shownTrash = repository.moveNoteToTrash(note.id)!!
+    repository.restoreNote(note.id)
+    assertFalse(repository.deleteNotePermanently(note.id, shownTrash))
+    val laterTrash = repository.moveNoteToTrash(note.id)!!
+    assertFalse(repository.deleteNotePermanently(note.id, shownTrash))
+    assertEquals(
+      laterTrash,
+      repository.loadWorkspaceSnapshot().trash.single { it.id == note.id }.trashedAt,
+    )
+    assertTrue(repository.deleteNotePermanently(note.id, laterTrash))
+  }
+
+  @Test
+  fun deletingANotebookUnlinksItsTrashedNotes() = runBlocking {
+    val notebook = repository.createNotebook("Gone")!!
+    val note = repository.createBlankNote("In notebook", "Body", notebook.id)
+    repository.moveNoteToTrash(note.id)
+    repository.deleteNotebook(notebook.id)
+    repository.restoreNote(note.id)
+    val restored = repository.loadWorkspaceSnapshot().notes.single { it.id == note.id }
+    assertEquals(emptyList<String>(), noteNotebookIds(restored))
   }
 
   @Test

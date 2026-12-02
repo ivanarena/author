@@ -1,7 +1,7 @@
 <script lang="ts">
   import { Check, FolderSymlink, Inbox, Notebook } from '@lucide/svelte';
   import type { LocalNote, LocalNotebook } from '$lib/client/db';
-  import { noteNotebookIds } from '$lib/client/note-utils';
+  import { liveNoteNotebookIds } from '$lib/client/note-utils';
   import type { NotebookAssignmentCallback } from './controller/ui-types';
 
   let {
@@ -20,7 +20,10 @@
     onAssign: NotebookAssignmentCallback;
   } = $props();
 
-  const notebookIds = $derived(noteNotebookIds(note));
+  // As in the sidebar: links to deleted notebooks do not count.
+  const notebookIds = $derived(
+    liveNoteNotebookIds(note, new Set(notebooks.map((notebook) => notebook.id)))
+  );
 
   function assign(event: MouseEvent, notebookId: string | null): void {
     event.stopPropagation();

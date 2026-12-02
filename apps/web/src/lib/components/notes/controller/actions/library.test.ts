@@ -17,7 +17,6 @@ const mocks = vi.hoisted(() => ({
   notebookNameExists: vi.fn(),
   renameNotebook: vi.fn(),
   setNoteFavorite: vi.fn(),
-  restoreLatestNoteSnapshot: vi.fn(),
   restoreNoteSnapshot: vi.fn(),
   restoreNote: vi.fn()
 }));
@@ -32,7 +31,6 @@ vi.mock('$lib/client/store', () => ({
   notebookNameExists: mocks.notebookNameExists,
   renameNotebook: mocks.renameNotebook,
   setNoteFavorite: mocks.setNoteFavorite,
-  restoreLatestNoteSnapshot: mocks.restoreLatestNoteSnapshot,
   restoreNoteSnapshot: mocks.restoreNoteSnapshot,
   restoreNote: mocks.restoreNote
 }));
@@ -47,7 +45,6 @@ import {
   deleteNotePermanentlyFromRow,
   deleteSelectedNotesPermanently,
   openNoteHistory,
-  restorePreviousNoteVersion,
   restoreSelectedNotes,
   restoreSelectedHistorySnapshot,
   selectedNotesHaveNotebook,
@@ -58,7 +55,8 @@ import {
   toggleNoteFavorite,
   toggleNoteSelection,
   toggleSelectedNotebookMenu,
-  trashSelectedNotes
+  trashSelectedNotes,
+  undoMoveToTrash
 } from './library';
 
 function note(overrides: Partial<LocalNote> = {}): LocalNote {
@@ -141,6 +139,9 @@ function controller(
     clearSelectedNotes: vi.fn(),
     closeContextMenu: vi.fn(),
     flushPendingSave: vi.fn(),
+    editorSessionId: 1,
+    fileDraftInNotebook: vi.fn(),
+    draftNoteId: vi.fn(() => null),
     localNotebookNameExists: vi.fn(() => false),
     newNote: vi.fn(),
     notify: vi.fn(),
@@ -164,18 +165,17 @@ describe('library actions', () => {
     );
     mocks.createNotebook.mockResolvedValue(notebook());
     mocks.deleteNotebook.mockResolvedValue(undefined);
-    mocks.deleteNotePermanently.mockResolvedValue(undefined);
+    mocks.deleteNotePermanently.mockResolvedValue(true);
     mocks.loadNoteSnapshots.mockResolvedValue([]);
-    mocks.moveNoteToTrash.mockResolvedValue(undefined);
+    mocks.moveNoteToTrash.mockResolvedValue('2026-05-29T11:00:00.000Z');
     mocks.notebookNameExists.mockResolvedValue(false);
     mocks.renameNotebook.mockResolvedValue(notebook({ name: 'Renamed' }));
     mocks.setNoteFavorite.mockImplementation(
       async (id: string, isFavorite: boolean) =>
         note({ id, isFavorite, syncStatus: 'pending' })
     );
-    mocks.restoreLatestNoteSnapshot.mockResolvedValue(null);
     mocks.restoreNoteSnapshot.mockResolvedValue(null);
-    mocks.restoreNote.mockResolvedValue(undefined);
+    mocks.restoreNote.mockResolvedValue(true);
   });
 
   it('keeps note selection stable and closes notebook menus', () => {
@@ -249,6 +249,137 @@ describe('library actions', () => {
     expect(model.selectNote).toHaveBeenCalledWith(next);
   });
 
+  it('offers Undo that reverses only its own trash and reopens the open note', async () => {
+    const open = note({ id: 'note-2' });
+    const other = note({ id: 'note-3' });
+    const model = controller({
+      selectedNote: open,
+      selectedNotes: [other, open]
+    });
+    mocks.moveNoteToTrash.mockResolvedValue('2026-05-29T11:00:00.000Z');
+
+    await trashSelectedNotes(model);
+
+    const [kind, title, , action] = vi.mocked(model.notify!).mock.calls[0];
+    expect([kind, title, action?.label]).toEqual([
+      'info',
+      '2 notes moved to Trash',
+      'Undo'
+    ]);
+    model.notes = [other, open];
+    mocks.restoreNote.mockResolvedValue(true);
+    await action!.run();
+    expect(mocks.restoreNote).toHaveBeenCalledWith(
+      'note-3',
+      '2026-05-29T11:00:00.000Z'
+    );
+    expect(mocks.restoreNote).toHaveBeenCalledWith(
+      'note-2',
+      '2026-05-29T11:00:00.000Z'
+    );
+    expect(model.selectNote).toHaveBeenLastCalledWith(open);
+  });
+
+  it('offers Undo only for the notes this call moved to Trash', async () => {
+    const first = note({ id: 'note-1' });
+    const elsewhere = note({ id: 'note-2' });
+    const model = controller({ selectedNotes: [first, elsewhere] });
+    mocks.moveNoteToTrash
+      .mockResolvedValueOnce('2026-05-29T11:00:00.000Z')
+      // Already trashed in another tab.
+      .mockResolvedValueOnce(null);
+
+    await trashSelectedNotes(model);
+
+    const [, title, , action] = vi.mocked(model.notify!).mock.calls[0];
+    expect(title).toBe('Moved to Trash');
+    await action!.run();
+    expect(mocks.restoreNote).toHaveBeenCalledTimes(1);
+    expect(mocks.restoreNote).toHaveBeenCalledWith(
+      'note-1',
+      '2026-05-29T11:00:00.000Z'
+    );
+  });
+
+  it('reports a failed trash write and still offers Undo for the notes moved', async () => {
+    const open = note({ id: 'note-2' });
+    const model = controller({
+      selectedNote: open,
+      selectedNotes: [note({ id: 'note-1' }), open],
+      // note-2 stays live: its write failed.
+      notes: [open]
+    });
+    mocks.moveNoteToTrash
+      .mockResolvedValueOnce('2026-05-29T11:00:00.000Z')
+      .mockRejectedValueOnce(new Error('disk full'));
+
+    await trashSelectedNotes(model);
+
+    expect(model.refresh).toHaveBeenCalled();
+    const calls = vi.mocked(model.notify!).mock.calls;
+    expect([calls[0][1], calls[0][3]?.label]).toEqual([
+      'Moved to Trash',
+      'Undo'
+    ]);
+    expect(calls[1].slice(0, 3)).toEqual([
+      'error',
+      'Could not move to Trash',
+      'disk full'
+    ]);
+    // The open note was not moved, so the editor keeps it.
+    expect(model.selectNote).not.toHaveBeenCalled();
+    expect(model.newNote).not.toHaveBeenCalled();
+  });
+
+  it('leaves the editor alone when a confirmed delete no longer applies', async () => {
+    const trashed = note({
+      id: 'trashed',
+      trashedAt: '2026-05-29T10:00:00.000Z'
+    });
+    mocks.deleteNotePermanently.mockResolvedValue(false);
+    const model = controller({
+      filterId: 'trash',
+      selectedNote: trashed,
+      selectedNoteIds: new Set(['trashed'])
+    });
+
+    await deleteNotePermanentlyFromRow(model, trashed);
+    await deleteSelectedNotesPermanently(
+      model,
+      new Map([['trashed', '2026-05-29T10:00:00.000Z']])
+    );
+
+    expect(model.selectNote).not.toHaveBeenCalled();
+    expect(model.newNote).not.toHaveBeenCalled();
+    expect(model.selectedNoteIds.has('trashed')).toBe(true);
+  });
+
+  it('keeps notes restored so far and offers Retry when Undo fails', async () => {
+    const model = controller({ notes: [] });
+    mocks.restoreNote
+      .mockResolvedValueOnce(true)
+      .mockRejectedValueOnce(new Error('disk full'));
+
+    await undoMoveToTrash(
+      model,
+      new Map([
+        ['a', '2026-05-29T11:00:00.000Z'],
+        ['b', '2026-05-29T11:00:00.000Z']
+      ]),
+      null
+    );
+
+    expect(model.refresh).toHaveBeenCalled();
+    const [kind, title, message, action] = vi.mocked(model.notify!).mock
+      .calls[0];
+    expect([kind, title, message, action?.label]).toEqual([
+      'error',
+      'Undo failed',
+      'disk full',
+      'Retry'
+    ]);
+  });
+
   it('restores and permanently deletes selected trashed notes explicitly', async () => {
     const trashed = note({
       id: 'trashed',
@@ -275,10 +406,13 @@ describe('library actions', () => {
         selectedNotes: [trashed],
         trash: [],
         clearSelectedNotes: vi.fn()
-      })
+      }),
+      new Map([['trashed', '2026-05-29T10:00:00.000Z']])
     );
 
-    expect(mocks.deleteNotePermanently).toHaveBeenCalledWith('trashed');
+    expect(mocks.deleteNotePermanently).toHaveBeenCalledWith('trashed', {
+      expectedTrashedAt: '2026-05-29T10:00:00.000Z'
+    });
   });
 
   it('creates notebooks only after local and remote duplicate checks pass', async () => {
@@ -302,6 +436,64 @@ describe('library actions', () => {
     expect(model.filterId).toBe(created.id);
     expect(model.newNotebookOpen).toBe(false);
     expect(model.notebookNameValue).toBe('');
+    expect(model.fileDraftInNotebook).not.toHaveBeenCalled();
+
+    // An unsaved draft goes into the new notebook too.
+    mocks.createNotebook.mockResolvedValueOnce(created);
+    const drafting = controller({ notebookNameValue: 'Ideas 2' });
+    await submitNewNotebookMenu(drafting);
+    expect(drafting.fileDraftInNotebook).toHaveBeenCalledWith(1, created.id);
+
+    // The note open when the user asked is filed, even if another is opened
+    // while the notebook is created; so is a draft saved meanwhile.
+    const asked = note({ id: 'asked' });
+    const switching = controller({
+      notebookNameValue: 'Ideas 3',
+      selectedNote: asked
+    });
+    mocks.createNotebook.mockImplementationOnce(async () => {
+      switching.selectedNote = note({ id: 'opened-later' });
+      return created;
+    });
+    mocks.assignNoteToNotebook.mockClear();
+    await submitNewNotebookMenu(switching);
+    expect(mocks.assignNoteToNotebook).toHaveBeenCalledTimes(1);
+    expect(mocks.assignNoteToNotebook).toHaveBeenCalledWith(
+      'asked',
+      created.id,
+      true
+    );
+    expect(switching.selectedNote?.id).toBe('opened-later');
+
+    mocks.createNotebook.mockResolvedValueOnce(created);
+    mocks.assignNoteToNotebook.mockClear();
+    const savedDraft = controller({
+      notebookNameValue: 'Ideas 4',
+      draftNoteId: vi.fn(() => 'draft-note')
+    });
+    await submitNewNotebookMenu(savedDraft);
+    expect(savedDraft.flushPendingSave).toHaveBeenCalled();
+    expect(mocks.assignNoteToNotebook).toHaveBeenCalledWith(
+      'draft-note',
+      created.id,
+      true
+    );
+
+    // The note was deleted before it could be filed: said so, form closed.
+    mocks.createNotebook.mockResolvedValueOnce(created);
+    mocks.assignNoteToNotebook.mockResolvedValueOnce(null);
+    const vanished = controller({
+      notebookNameValue: 'Ideas 5',
+      selectedNote: note({ id: 'vanished' }),
+      newNotebookOpen: true
+    });
+    await submitNewNotebookMenu(vanished);
+    expect(vanished.newNotebookOpen).toBe(false);
+    expect(vanished.notify).toHaveBeenCalledWith(
+      'error',
+      'Notebook created, but the note was not added to it',
+      'The note no longer exists.'
+    );
 
     const duplicate = controller({
       notebookNameValue: 'Ideas',
@@ -392,7 +584,9 @@ describe('library actions', () => {
       }),
       trashed
     );
-    expect(mocks.deleteNotePermanently).toHaveBeenCalledWith('trashed');
+    expect(mocks.deleteNotePermanently).toHaveBeenCalledWith('trashed', {
+      expectedTrashedAt: '2026-05-29T10:00:00.000Z'
+    });
   });
 
   it('toggles row favorites after flushing pending editor text', async () => {
@@ -416,47 +610,6 @@ describe('library actions', () => {
 
     await toggleNoteFavorite(model, note({ id: 'trashed', trashedAt: 'now' }));
     expect(mocks.setNoteFavorite).toHaveBeenCalledTimes(1);
-  });
-
-  it('restores the latest local note snapshot from the row context', async () => {
-    const selected = note({ id: 'note-1', title: 'Current' });
-    const restored = note({
-      id: 'note-1',
-      title: 'Previous',
-      syncStatus: 'pending'
-    });
-    mocks.restoreLatestNoteSnapshot.mockResolvedValueOnce(restored);
-    const model = controller({
-      selectedNote: selected,
-      notes: [restored]
-    });
-
-    await restorePreviousNoteVersion(model, selected);
-
-    expect(model.flushPendingSave).toHaveBeenCalled();
-    expect(mocks.restoreLatestNoteSnapshot).toHaveBeenCalledWith('note-1');
-    expect(model.refresh).toHaveBeenCalled();
-    expect(model.selectNote).toHaveBeenCalledWith(restored);
-    expect(model.notify).toHaveBeenCalledWith(
-      'success',
-      'Previous version restored',
-      'The restored text is saved locally and queued for sync.'
-    );
-  });
-
-  it('reports when a note has no local snapshot to restore', async () => {
-    const selected = note({ id: 'note-1' });
-    const model = controller({ selectedNote: selected });
-
-    await restorePreviousNoteVersion(model, selected);
-
-    expect(mocks.restoreLatestNoteSnapshot).toHaveBeenCalledWith('note-1');
-    expect(model.selectNote).not.toHaveBeenCalled();
-    expect(model.notify).toHaveBeenCalledWith(
-      'info',
-      'No previous version',
-      'No local note history is available for this note yet.'
-    );
   });
 
   it('opens local note history and selects the newest snapshot', async () => {

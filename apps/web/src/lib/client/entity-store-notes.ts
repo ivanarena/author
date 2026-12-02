@@ -1,9 +1,4 @@
-import {
-  localDb,
-  type LocalNote,
-  type LocalNoteSnapshot,
-  type LocalNoteSnapshotReason
-} from './db';
+import { localDb, type LocalNote, type LocalNoteSnapshot } from './db';
 import { decryptNoteFields, encryptNoteFields } from './encryption';
 import { getOrCreateDevice, newId, nowIso } from './local-state';
 import { noteNotebookIds, primaryNotebookId } from './note-utils';
@@ -53,20 +48,49 @@ export async function updateNoteContent(
     return plainNote;
   }
 
+  // Prepared outside the transaction (encryption is not an IndexedDB request).
   const device = await getOrCreateDevice();
-  const updated: LocalNote = {
+  const now = nowIso();
+  const encrypted = await encryptNoteFields({
     ...note,
     title: trimmedTitle,
-    body,
-    updatedAt: nowIso(),
-    deviceId: device.id,
-    version: note.version + 1,
-    syncStatus: 'pending'
-  };
-
-  await recordLocalNoteSnapshot(note, 'edit');
-  await localDb.notes.put(await encryptNoteFields(updated));
-  return updated;
+    body
+  });
+  const snapshot = await encryptNoteFields({
+    ...note,
+    snapshotId: newId(),
+    savedAt: now,
+    reason: 'edit'
+  } satisfies LocalNoteSnapshot);
+  // Only the text changes, on the row as it is at commit: a trash or
+  // permanent delete that landed since the read above (another tab, a sync)
+  // is kept. Deleted meanwhile: null, and the caller keeps the text as a new
+  // note.
+  const written = await localDb.transaction(
+    'rw',
+    [localDb.notes, localDb.noteSnapshots],
+    async () => {
+      const current = await localDb.notes.get(noteId);
+      if (!current || current.deletedAt) return null;
+      const next: LocalNote = {
+        ...current,
+        title: encrypted.title,
+        body: encrypted.body,
+        titleHash: encrypted.titleHash,
+        bodyHash: encrypted.bodyHash,
+        updatedAt: now,
+        deviceId: device.id,
+        version: current.version + 1,
+        syncStatus: 'pending'
+      };
+      await localDb.noteSnapshots.put(historyEntry(current, note, snapshot));
+      await localDb.notes.put(next);
+      return next;
+    }
+  );
+  if (!written) return null;
+  await pruneSnapshotsAfterCommit(noteId);
+  return { ...written, title: trimmedTitle, body };
 }
 
 export async function assignNoteToNotebook(
@@ -77,35 +101,84 @@ export async function assignNoteToNotebook(
   const note = await localDb.notes.get(noteId);
   if (!note || note.deletedAt) return note ?? null;
 
+  // Nothing to change (judged on the row read here; the write below applies
+  // the change to the row as it is then).
   const currentIds = noteNotebookIds(note);
-  const notebookIds = notebookId
-    ? assigned
-      ? currentIds.includes(notebookId)
-        ? currentIds
-        : [...currentIds, notebookId]
-      : currentIds.filter((id) => id !== notebookId)
-    : [];
-
-  if (currentIds.join('\0') === notebookIds.join('\0'))
+  const nextIds = (ids: string[]) =>
+    notebookId
+      ? assigned
+        ? ids.includes(notebookId)
+          ? ids
+          : [...ids, notebookId]
+        : ids.filter((id) => id !== notebookId)
+      : [];
+  if (currentIds.join('\0') === nextIds(currentIds).join('\0'))
     return decryptNoteFields(note);
 
   const device = await getOrCreateDevice();
-  const updated: LocalNote = {
-    ...note,
-    notebookIds,
-    notebookId: primaryNotebookId(notebookIds),
-    updatedAt: nowIso(),
-    deviceId: device.id,
-    version: note.version + 1,
-    syncStatus: 'pending'
-  };
-
-  await localDb.notes.put(updated);
+  const now = nowIso();
+  // The links are recomputed from the row as stored at commit.
+  const updated = await patchLiveNote(noteId, (current) => {
+    const notebookIds = nextIds(noteNotebookIds(current));
+    return {
+      ...current,
+      notebookIds,
+      notebookId: primaryNotebookId(notebookIds),
+      updatedAt: now,
+      deviceId: device.id,
+      version: current.version + 1,
+      syncStatus: 'pending'
+    };
+  });
+  if (!updated) return (await localDb.notes.get(noteId)) ?? null;
   await forgetRecordedNotebookAssignments(
     noteId,
-    currentIds.filter((id) => !notebookIds.includes(id))
+    currentIds.filter((id) => !noteNotebookIds(updated).includes(id))
   );
   return decryptNoteFields(updated);
+}
+
+/**
+ * Applies `patch` to the note as stored at commit, in one transaction, so a
+ * change that landed since the caller read it (new text, a trash or delete
+ * from another tab) is kept. Null if the note is gone or deleted.
+ */
+async function patchLiveNote(
+  noteId: string,
+  patch: (current: LocalNote) => LocalNote
+): Promise<LocalNote | null> {
+  return await localDb.transaction('rw', localDb.notes, async () => {
+    const current = await localDb.notes.get(noteId);
+    if (!current || current.deletedAt) return null;
+    const next = patch(current);
+    await localDb.notes.put(next);
+    return next;
+  });
+}
+
+// The history entry for overwriting `current`: the one prepared from the row
+// read earlier, or, if the row changed since, the row itself (already stored
+// encrypted), so the version actually replaced is the one kept.
+function historyEntry(
+  current: LocalNote,
+  read: LocalNote,
+  prepared: LocalNoteSnapshot
+): LocalNoteSnapshot {
+  return current.version === read.version &&
+    current.updatedAt === read.updatedAt
+    ? prepared
+    : {
+        ...current,
+        snapshotId: prepared.snapshotId,
+        savedAt: prepared.savedAt,
+        reason: prepared.reason
+      };
+}
+
+// History upkeep after a committed change: failing must not report the
+// change itself as failed.
+async function pruneSnapshotsAfterCommit(noteId: string): Promise<void> {
+  await pruneLocalNoteSnapshots(noteId).catch(() => undefined);
 }
 
 /**
@@ -147,74 +220,170 @@ export async function setNoteFavorite(
   }
 
   const device = await getOrCreateDevice();
-  const updated: LocalNote = {
-    ...note,
+  const now = nowIso();
+  const updated = await patchLiveNote(noteId, (current) => ({
+    ...current,
     isFavorite,
-    updatedAt: nowIso(),
+    updatedAt: now,
     deviceId: device.id,
-    version: note.version + 1,
+    version: current.version + 1,
     syncStatus: 'pending'
-  };
-
-  await localDb.notes.put(updated);
+  }));
+  if (!updated) return (await localDb.notes.get(noteId)) ?? null;
   return decryptNoteFields(updated);
 }
 
-export async function moveNoteToTrash(noteId: string): Promise<void> {
+/** Returns the trashedAt this call wrote (identifies the operation for Undo), or null. */
+export async function moveNoteToTrash(noteId: string): Promise<string | null> {
   const note = await localDb.notes.get(noteId);
-  if (!note || note.trashedAt) return;
+  if (!note || note.trashedAt || note.deletedAt) return null;
 
+  // Prepared outside the transaction, as in restoreNote.
   const device = await getOrCreateDevice();
   const now = nowIso();
-  await recordLocalNoteSnapshot(note, 'trash');
-  await localDb.notes.put({
+  const snapshot = await encryptNoteFields({
     ...note,
-    trashedAt: now,
-    updatedAt: now,
-    deviceId: device.id,
-    version: note.version + 1,
-    syncStatus: 'pending'
-  });
+    snapshotId: newId(),
+    savedAt: now,
+    reason: 'trash'
+  } satisfies LocalNoteSnapshot);
+  // Compare-and-write: of two concurrent trash calls (two tabs), only one
+  // moves the note and gets a trashedAt to offer for Undo.
+  const trashed = await localDb.transaction(
+    'rw',
+    [localDb.notes, localDb.noteSnapshots],
+    async () => {
+      const current = await localDb.notes.get(noteId);
+      // An edit that landed meanwhile is trashed with the note (the history
+      // entry above holds the text read before it).
+      if (!current || current.trashedAt || current.deletedAt) return false;
+      await localDb.noteSnapshots.put(snapshot);
+      await localDb.notes.put({
+        ...current,
+        trashedAt: now,
+        updatedAt: now,
+        deviceId: device.id,
+        version: current.version + 1,
+        syncStatus: 'pending'
+      });
+      return true;
+    }
+  );
+  if (!trashed) return null;
+  // Committed: history upkeep failing must not hide that (or its Undo).
+  await pruneSnapshotsAfterCommit(noteId);
+  return now;
 }
 
-export async function restoreNote(noteId: string): Promise<void> {
+/**
+ * Restores a trashed note. With `expectedTrashedAt` (Undo), only the trash
+ * operation that set that timestamp is reversed: a later trash of the same
+ * note, from another tab or a sync, is left alone. Returns whether it restored.
+ */
+export async function restoreNote(
+  noteId: string,
+  expectedTrashedAt?: string
+): Promise<boolean> {
   const note = await localDb.notes.get(noteId);
-  if (!note || !note.trashedAt) return;
+  // A permanently deleted note (tombstone) keeps its trashedAt; never revive it.
+  if (!note || !note.trashedAt || note.deletedAt) return false;
+  if (expectedTrashedAt !== undefined && note.trashedAt !== expectedTrashedAt)
+    return false;
 
+  // Prepared outside the transaction: encryption is not an IndexedDB request
+  // and awaiting it inside would commit the transaction early.
   const device = await getOrCreateDevice();
   const now = nowIso();
-  await recordLocalNoteSnapshot(note, 'restore');
-  await localDb.notes.put({
+  const snapshot = await encryptNoteFields({
     ...note,
-    trashedAt: null,
-    updatedAt: now,
-    deviceId: device.id,
-    version: note.version + 1,
-    syncStatus: 'pending'
-  });
+    snapshotId: newId(),
+    savedAt: now,
+    reason: 'restore'
+  } satisfies LocalNoteSnapshot);
+  // Compare-and-write, in one transaction with the notebook check.
+  const restored = await localDb.transaction(
+    'rw',
+    [localDb.notes, localDb.noteSnapshots, localDb.notebooks],
+    async () => {
+      const current = await localDb.notes.get(noteId);
+      // Compared on the trash operation itself: restored, deleted or trashed
+      // again since the read above, the note is left alone. Other changes
+      // (e.g. a sync acknowledgement) do not block the restore.
+      if (
+        !current ||
+        current.deletedAt ||
+        current.trashedAt !== note.trashedAt
+      ) {
+        return false;
+      }
+      // A link to a notebook deleted meanwhile (e.g. by an older client)
+      // must not come back with the note.
+      const liveNotebookIds = new Set(
+        (await localDb.notebooks.toArray())
+          .filter((notebook) => !notebook.deletedAt)
+          .map((notebook) => notebook.id)
+      );
+      const notebookIds = noteNotebookIds(current).filter((id) =>
+        liveNotebookIds.has(id)
+      );
+      await localDb.noteSnapshots.put(snapshot);
+      await localDb.notes.put({
+        ...current,
+        notebookIds,
+        notebookId: primaryNotebookId(notebookIds),
+        trashedAt: null,
+        updatedAt: now,
+        deviceId: device.id,
+        version: current.version + 1,
+        syncStatus: 'pending'
+      });
+      return true;
+    }
+  );
+  if (restored) await pruneSnapshotsAfterCommit(noteId);
+  return restored;
 }
 
-export async function deleteNotePermanently(noteId: string): Promise<void> {
-  const note = await localDb.notes.get(noteId);
-  if (!note || note.deletedAt) return;
-
-  await deleteLocalNoteSnapshots(noteId);
-  if (isLocalOnlyRecord(note)) {
-    await localDb.notes.delete(noteId);
-    return;
-  }
-
+/**
+ * Deletes a note for good. With `expectedTrashedAt` (a confirmed delete from
+ * Trash) the check and the write happen in one transaction: a note restored
+ * meanwhile, or trashed again later, is kept along with its history.
+ */
+export async function deleteNotePermanently(
+  noteId: string,
+  { expectedTrashedAt }: { expectedTrashedAt?: string } = {}
+): Promise<boolean> {
   const device = await getOrCreateDevice();
   const now = nowIso();
-  await localDb.notes.put({
-    ...note,
-    deletedAt: now,
-    trashedAt: note.trashedAt ?? now,
-    updatedAt: now,
-    deviceId: device.id,
-    version: note.version + 1,
-    syncStatus: 'pending'
-  });
+  return await localDb.transaction(
+    'rw',
+    [localDb.notes, localDb.noteSnapshots],
+    async () => {
+      const note = await localDb.notes.get(noteId);
+      if (!note || note.deletedAt) return false;
+      if (
+        expectedTrashedAt !== undefined &&
+        note.trashedAt !== expectedTrashedAt
+      )
+        return false;
+
+      await deleteLocalNoteSnapshots(noteId);
+      if (isLocalOnlyRecord(note)) {
+        await localDb.notes.delete(noteId);
+        return true;
+      }
+      await localDb.notes.put({
+        ...note,
+        deletedAt: now,
+        trashedAt: note.trashedAt ?? now,
+        updatedAt: now,
+        deviceId: device.id,
+        version: note.version + 1,
+        syncStatus: 'pending'
+      });
+      return true;
+    }
+  );
 }
 
 export async function loadNoteSnapshots(
@@ -227,14 +396,6 @@ export async function loadNoteSnapshots(
     .toArray();
   const sorted = sortLocalNoteSnapshots(snapshots).slice(0, limit);
   return Promise.all(sorted.map((snapshot) => decryptNoteFields(snapshot)));
-}
-
-export async function restoreLatestNoteSnapshot(
-  noteId: string
-): Promise<LocalNote | null> {
-  const [snapshot] = await loadNoteSnapshots(noteId, 1);
-  if (!snapshot) return null;
-  return restoreLoadedNoteSnapshot(noteId, snapshot);
 }
 
 export async function restoreNoteSnapshot(
@@ -254,38 +415,47 @@ async function restoreLoadedNoteSnapshot(
   const note = await localDb.notes.get(noteId);
   if (!note || note.deletedAt || note.trashedAt) return null;
 
+  // Prepared outside the transaction (encryption is not an IndexedDB request).
   const device = await getOrCreateDevice();
   const now = nowIso();
-  const updated: LocalNote = {
+  const encrypted = await encryptNoteFields({
     ...note,
     title: snapshot.title,
-    body: snapshot.body,
-    updatedAt: now,
-    deviceId: device.id,
-    version: note.version + 1,
-    syncStatus: 'pending'
-  };
-
-  await recordLocalNoteSnapshot(note, 'restore');
-  await localDb.notes.put(await encryptNoteFields(updated));
-  return updated;
-}
-
-async function recordLocalNoteSnapshot(
-  note: LocalNote,
-  reason: LocalNoteSnapshotReason
-): Promise<void> {
-  if (note.deletedAt) return;
-
-  const savedAt = nowIso();
-  const snapshot: LocalNoteSnapshot = {
+    body: snapshot.body
+  });
+  const previous = await encryptNoteFields({
     ...note,
     snapshotId: newId(),
-    savedAt,
-    reason
-  };
-  await localDb.noteSnapshots.put(await encryptNoteFields(snapshot));
-  await pruneLocalNoteSnapshots(note.id);
+    savedAt: now,
+    reason: 'restore'
+  } satisfies LocalNoteSnapshot);
+  // On the row as stored at commit: trashed or deleted meanwhile, nothing is
+  // restored; the version replaced is the one kept in history.
+  const restored = await localDb.transaction(
+    'rw',
+    [localDb.notes, localDb.noteSnapshots],
+    async () => {
+      const current = await localDb.notes.get(noteId);
+      if (!current || current.deletedAt || current.trashedAt) return null;
+      const next: LocalNote = {
+        ...current,
+        title: encrypted.title,
+        body: encrypted.body,
+        titleHash: encrypted.titleHash,
+        bodyHash: encrypted.bodyHash,
+        updatedAt: now,
+        deviceId: device.id,
+        version: current.version + 1,
+        syncStatus: 'pending'
+      };
+      await localDb.noteSnapshots.put(historyEntry(current, note, previous));
+      await localDb.notes.put(next);
+      return next;
+    }
+  );
+  if (!restored) return null;
+  await pruneSnapshotsAfterCommit(noteId);
+  return { ...restored, title: snapshot.title, body: snapshot.body };
 }
 
 async function pruneLocalNoteSnapshots(noteId: string): Promise<void> {

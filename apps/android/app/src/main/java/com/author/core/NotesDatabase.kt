@@ -127,6 +127,16 @@ class NotesDatabase(
     writableDatabase.transaction { notes.forEach { putNote(it) } }
   }
 
+  /**
+   * Replaces a note only while [unchanged] holds for the stored row, in one transaction, so a
+   * change that lands in between (e.g. from a sync) is never overwritten. Returns whether it wrote.
+   */
+  fun replaceNoteIf(
+    id: String,
+    unchanged: (LocalNote) -> Boolean,
+    update: (LocalNote) -> LocalNote,
+  ): Boolean = deleteOrReplaceNoteIf(id, unchanged, update)
+
   fun getNote(id: String): LocalNote? =
     readableDatabase.queryOne("notes", "id = ?", arrayOf(id)) { it.toNote() }
 
@@ -135,6 +145,26 @@ class NotesDatabase(
   fun deleteNote(id: String) {
     writableDatabase.delete("notes", "id = ?", arrayOf(id))
   }
+
+  /**
+   * While [unchanged] holds for the stored note, in one transaction: writes [replacement]'s result,
+   * or removes the row when it returns null. Returns whether it changed anything.
+   */
+  fun deleteOrReplaceNoteIf(
+    id: String,
+    unchanged: (LocalNote) -> Boolean,
+    replacement: (LocalNote) -> LocalNote?,
+  ): Boolean =
+    writableDatabase.transaction {
+      val current = getNote(id)
+      if (current == null || !unchanged(current)) {
+        false
+      } else {
+        val next = replacement(current)
+        if (next == null) delete("notes", "id = ?", arrayOf(id)) else putNote(next)
+        true
+      }
+    }
 
   fun pendingNotes(): List<LocalNote> =
     readableDatabase.queryAll("notes", "sync_status = ?", arrayOf("pending")) { it.toNote() }

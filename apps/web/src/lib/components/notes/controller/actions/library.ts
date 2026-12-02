@@ -3,7 +3,7 @@ import type {
   LocalNotebook,
   LocalNoteSnapshot
 } from '$lib/client/db';
-import { noteNotebookIds } from '$lib/client/note-utils';
+import { liveNoteNotebookIds, noteNotebookIds } from '$lib/client/note-utils';
 import {
   assignNoteToNotebook,
   createNotebook,
@@ -14,11 +14,10 @@ import {
   notebookNameExists,
   renameNotebook,
   setNoteFavorite,
-  restoreLatestNoteSnapshot,
   restoreNoteSnapshot,
   restoreNote
 } from '$lib/client/store';
-import type { NotesFilterId } from '../models';
+import type { NotesFilterId, NotificationAction } from '../models';
 
 export interface NotesLibraryActionController {
   deletingNotebookId: string | null;
@@ -49,12 +48,16 @@ export interface NotesLibraryActionController {
   clearSelectedNotes: () => void;
   closeContextMenu: () => void;
   flushPendingSave: () => Promise<void>;
+  editorSessionId: number;
+  fileDraftInNotebook: (session: number, notebookId: string) => void;
+  draftNoteId: (session: number) => string | null;
   localNotebookNameExists: (name: string, excludeId?: string) => boolean;
   newNote: () => Promise<void>;
   notify?: (
     kind: 'success' | 'error' | 'info',
     title: string,
-    message?: string
+    message?: string,
+    action?: NotificationAction
   ) => void;
   refresh: () => Promise<void>;
   selectNote: (note: LocalNote) => Promise<void>;
@@ -141,8 +144,10 @@ export function selectedNotesHaveNotebook(
 ): boolean {
   const notes = controller.selectedNotes.filter((note) => !note.trashedAt);
   if (!notes.length) return false;
+  // As in the sidebar: links to deleted notebooks do not count.
+  const live = new Set(controller.notebooks.map((notebook) => notebook.id));
   if (notebookId === null)
-    return notes.every((note) => noteNotebookIds(note).length === 0);
+    return notes.every((note) => liveNoteNotebookIds(note, live).length === 0);
   return notes.every((note) => noteNotebookIds(note).includes(notebookId));
 }
 
@@ -152,15 +157,33 @@ export async function trashSelectedNotes(
   const notes = controller.selectedNotes.filter((note) => !note.trashedAt);
   if (!notes.length) return;
   await controller.flushPendingSave();
-  for (const note of notes) {
-    await moveNoteToTrash(note.id);
-  }
-  const selectedNoteWasTrashed = Boolean(
-    controller.selectedNote &&
-    notes.some((note) => note.id === controller.selectedNote?.id)
-  );
+  // Only the notes this call moved (each with its trash revision): a note
+  // already trashed elsewhere is not offered for Undo.
+  const trashedAt = new Map<string, string>();
+  const openNoteId = controller.selectedNote?.id;
+  // A failed write is reported, and does not hide the notes already moved
+  // (or their Undo).
+  const failure = await catchFailure(async () => {
+    for (const note of notes) {
+      const at = await moveNoteToTrash(note.id);
+      if (at) trashedAt.set(note.id, at);
+    }
+  });
   controller.clearSelectedNotes();
   await controller.refresh();
+  notifyMovedToTrash(
+    controller,
+    trashedAt,
+    openNoteId && trashedAt.has(openNoteId) ? openNoteId : null
+  );
+  if (failure) notifyFailure(controller, 'Could not move to Trash', failure);
+  // The open note is in the Trash now (moved here or elsewhere), not kept
+  // live by a failed write.
+  const selectedNoteWasTrashed = Boolean(
+    openNoteId &&
+    notes.some((note) => note.id === openNoteId) &&
+    !controller.notes.some((note) => note.id === openNoteId)
+  );
 
   if (selectedNoteWasTrashed) {
     const next =
@@ -171,6 +194,84 @@ export async function trashSelectedNotes(
       await controller.newNote();
     }
   }
+}
+
+// Runs `operation` and returns its error instead of throwing it.
+async function catchFailure(
+  operation: () => Promise<void>
+): Promise<unknown | null> {
+  try {
+    await operation();
+    return null;
+  } catch (error) {
+    return error;
+  }
+}
+
+function notifyFailure(
+  controller: NotesLibraryActionController,
+  title: string,
+  error: unknown
+): void {
+  controller.notify?.(
+    'error',
+    title,
+    error instanceof Error ? error.message : 'Try again.'
+  );
+}
+
+// Same "Moved to Trash · Undo" notification as the Android app. trashedAt
+// comes from each trash write and identifies that operation, so an older Undo
+// cannot reverse a later trash of the same note.
+function notifyMovedToTrash(
+  controller: NotesLibraryActionController,
+  trashedAt: Map<string, string>,
+  reopenNoteId: string | null
+): void {
+  if (!trashedAt.size) return;
+  controller.notify?.(
+    'info',
+    trashedAt.size === 1
+      ? 'Moved to Trash'
+      : `${trashedAt.size} notes moved to Trash`,
+    '',
+    {
+      label: 'Undo',
+      run: () => undoMoveToTrash(controller, trashedAt, reopenNoteId)
+    }
+  );
+}
+
+export async function undoMoveToTrash(
+  controller: NotesLibraryActionController,
+  trashedAt: Map<string, string>,
+  reopenNoteId: string | null
+): Promise<void> {
+  const restoredIds: string[] = [];
+  try {
+    for (const [id, at] of trashedAt) {
+      // The store compares against the stored record, so a later trash of the
+      // same note (another tab, a sync) is never reversed by this Undo.
+      if (await restoreNote(id, at)) restoredIds.push(id);
+    }
+  } catch (error) {
+    // Notes restored so far stay restored; Retry skips them (their trashedAt
+    // no longer matches) and restores the rest.
+    controller.notify?.(
+      'error',
+      'Undo failed',
+      error instanceof Error ? error.message : 'Some notes are still in Trash',
+      {
+        label: 'Retry',
+        run: () => undoMoveToTrash(controller, trashedAt, reopenNoteId)
+      }
+    );
+  } finally {
+    await controller.refresh();
+  }
+  if (!reopenNoteId || !restoredIds.includes(reopenNoteId)) return;
+  const restored = controller.notes.find((note) => note.id === reopenNoteId);
+  if (restored) await controller.selectNote(restored);
 }
 
 export async function restoreSelectedNotes(
@@ -191,21 +292,33 @@ export async function restoreSelectedNotes(
   if (restored) await controller.selectNote(restored);
 }
 
+// `confirmed` holds each note's trashedAt as shown when the user confirmed:
+// only that trash revision is deleted (see deleteNotePermanently).
 export async function deleteSelectedNotesPermanently(
-  controller: NotesLibraryActionController
+  controller: NotesLibraryActionController,
+  confirmed: ReadonlyMap<string, string>
 ): Promise<void> {
-  const notes = controller.selectedNotes.filter((note) => note.trashedAt);
-  if (!notes.length) return;
+  if (!confirmed.size) return;
   await controller.flushPendingSave();
-  for (const note of notes) {
-    await deleteNotePermanently(note.id);
-  }
-  const selectedNoteWasDeleted = Boolean(
-    controller.selectedNote &&
-    notes.some((note) => note.id === controller.selectedNote?.id)
-  );
-  controller.clearSelectedNotes();
+  // Taken before refresh(), which can drop the note that is gone.
+  const openNoteId = controller.selectedNote?.id;
+  // The confirmed notes, not the selection now (it can change while the
+  // dialog is open).
+  const deletedIds = new Set<string>();
+  const failure = await catchFailure(async () => {
+    for (const [id, expectedTrashedAt] of confirmed) {
+      if (await deleteNotePermanently(id, { expectedTrashedAt })) {
+        deletedIds.add(id);
+      }
+    }
+  });
+  for (const id of deletedIds) controller.selectedNoteIds.delete(id);
+  controller.selectedNoteIds = new Set(controller.selectedNoteIds);
   await controller.refresh();
+  if (failure) notifyFailure(controller, 'Could not delete notes', failure);
+  const selectedNoteWasDeleted = Boolean(
+    openNoteId && deletedIds.has(openNoteId)
+  );
 
   if (selectedNoteWasDeleted) {
     const next =
@@ -298,6 +411,15 @@ export async function submitNewNotebookMenu(
     return;
   }
 
+  // What was open when the user asked, not whatever is open once the
+  // notebook exists: a saved note, or the draft of this editor session.
+  const targetNoteId = controller.selectedNote?.trashedAt
+    ? null
+    : (controller.selectedNote?.id ?? null);
+  const draftSession = controller.selectedNote
+    ? null
+    : controller.editorSessionId;
+
   if (
     controller.localNotebookNameExists(name) ||
     (await notebookNameExists(name))
@@ -309,18 +431,44 @@ export async function submitNewNotebookMenu(
   const notebook = await createNotebook(name);
   if (notebook) {
     controller.filterId = notebook.id;
-    if (controller.selectedNote && !controller.selectedNote.trashedAt) {
-      const updated = await assignNoteToNotebook(
-        controller.selectedNote.id,
-        notebook.id,
-        true
-      );
-      if (updated) controller.selectedNote = updated;
-    }
-    await controller.refresh();
+    // The notebook exists now: the form closes even if filing fails (asking
+    // again would only say it already exists).
     controller.newNotebookOpen = false;
     controller.notebookNameValue = '';
     controller.notebookError = '';
+    const failure = await catchFailure(async () => {
+      let noteId = targetNoteId;
+      if (draftSession !== null) {
+        // Unsaved, the draft's first save files it there; saved meanwhile
+        // (with the old notebook), it is assigned below.
+        controller.fileDraftInNotebook(draftSession, notebook.id);
+        await controller.flushPendingSave();
+        noteId = controller.draftNoteId(draftSession);
+      }
+      if (noteId) {
+        const updated = await assignNoteToNotebook(noteId, notebook.id, true);
+        // Gone or deleted meanwhile (another tab): nothing was filed.
+        if (
+          !updated ||
+          updated.deletedAt ||
+          !noteNotebookIds(updated).includes(notebook.id)
+        ) {
+          throw new Error('The note no longer exists.');
+        }
+        if (controller.selectedNote?.id === noteId) {
+          controller.selectedNote = updated;
+        }
+      }
+    });
+    // Reported first: a failing list refresh must not hide it.
+    if (failure) {
+      notifyFailure(
+        controller,
+        `Notebook created, but the note was not added to it`,
+        failure
+      );
+    }
+    await controller.refresh();
   } else {
     controller.notebookError = 'Notebook already exists';
   }
@@ -427,10 +575,11 @@ export async function trashNote(
   controller: NotesLibraryActionController,
   note: LocalNote
 ): Promise<void> {
-  await moveNoteToTrash(note.id);
+  const trashedAt = await moveNoteToTrash(note.id);
   await controller.refresh();
 
-  if (controller.selectedNote?.id === note.id) {
+  const wasOpen = controller.selectedNote?.id === note.id;
+  if (wasOpen) {
     const next =
       controller.notes.find((candidate) => candidate.id !== note.id) ?? null;
     if (next) {
@@ -438,6 +587,14 @@ export async function trashNote(
     } else {
       await controller.newNote();
     }
+  }
+  // Null: already trashed elsewhere, nothing for this Undo to reverse.
+  if (trashedAt) {
+    notifyMovedToTrash(
+      controller,
+      new Map([[note.id, trashedAt]]),
+      wasOpen ? note.id : null
+    );
   }
 }
 
@@ -452,36 +609,6 @@ export async function restoreNoteFromRow(
     (candidate) => candidate.id === note.id
   );
   if (restored) await controller.selectNote(restored);
-}
-
-export async function restorePreviousNoteVersion(
-  controller: NotesLibraryActionController,
-  note: LocalNote
-): Promise<void> {
-  if (note.trashedAt) return;
-  await controller.flushPendingSave();
-  const restored = await restoreLatestNoteSnapshot(note.id);
-  if (!restored) {
-    controller.notify?.(
-      'info',
-      'No previous version',
-      'No local note history is available for this note yet.'
-    );
-    return;
-  }
-
-  await controller.refresh();
-  const current =
-    controller.notes.find((candidate) => candidate.id === restored.id) ??
-    restored;
-  if (controller.selectedNote?.id === note.id) {
-    await controller.selectNote(current);
-  }
-  controller.notify?.(
-    'success',
-    'Previous version restored',
-    'The restored text is saved locally and queued for sync.'
-  );
 }
 
 export async function openNoteHistory(
@@ -569,13 +696,22 @@ export async function restoreSelectedHistorySnapshot(
   );
 }
 
+// Deletes the trash revision of `note` as given (the one the user confirmed).
 export async function deleteNotePermanentlyFromRow(
   controller: NotesLibraryActionController,
   note: LocalNote
 ): Promise<void> {
   if (!note.trashedAt) return;
   await controller.flushPendingSave();
-  await deleteNotePermanently(note.id);
+  // Restored or trashed again while the dialog was open: nothing changes.
+  if (
+    !(await deleteNotePermanently(note.id, {
+      expectedTrashedAt: note.trashedAt
+    }))
+  ) {
+    await controller.refresh();
+    return;
+  }
   const selectedNoteWasDeleted = controller.selectedNote?.id === note.id;
   controller.selectedNoteIds.delete(note.id);
   controller.selectedNoteIds = new Set(controller.selectedNoteIds);

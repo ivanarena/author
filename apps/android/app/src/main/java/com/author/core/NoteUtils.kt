@@ -337,10 +337,20 @@ private fun isWordCharacter(codePoint: Int): Boolean =
       else -> false
     }
 
-fun countNotesByNotebook(items: List<LocalNote>): Map<String, Int> {
+// With activeNotebookIds, links to deleted notebooks (e.g. synced from an older client) are
+// ignored, so such a note counts as unfiled.
+private fun liveNotebookIds(note: LocalNote, activeNotebookIds: Set<String>?): List<String> =
+  noteNotebookIds(note).let { ids ->
+    if (activeNotebookIds == null) ids else ids.filter { it in activeNotebookIds }
+  }
+
+fun countNotesByNotebook(
+  items: List<LocalNote>,
+  activeNotebookIds: Set<String>? = null,
+): Map<String, Int> {
   val counts = mutableMapOf<String, Int>()
   for (note in items) {
-    val ids = noteNotebookIds(note)
+    val ids = liveNotebookIds(note, activeNotebookIds)
     if (ids.isEmpty()) {
       counts[""] = (counts[""] ?: 0) + 1
     } else {
@@ -371,10 +381,11 @@ fun filterNotesForView(
   notes: List<LocalNote>,
   trash: List<LocalNote>,
   filterId: String,
+  activeNotebookIds: Set<String>? = null,
 ): List<LocalNote> {
   if (filterId == "trash") return trash
   return notes.filter { note ->
-    val ids = noteNotebookIds(note)
+    val ids = liveNotebookIds(note, activeNotebookIds)
     when (filterId) {
       "all" -> true
       NOTE_FILTER_FAVORITES_ID -> note.isFavorite
@@ -389,6 +400,8 @@ fun filterNotesByAdvancedFilters(
   notebookFilterIds: Set<String>,
   dateRangeFilters: Set<String>,
   now: Instant = Instant.now(),
+  // When given, links to other (deleted) notebooks are ignored, as in filterNotesForView.
+  activeNotebookIds: Set<String>? = null,
 ): List<LocalNote> {
   val notebooks =
     notebookFilterIds
@@ -398,13 +411,17 @@ fun filterNotesByAdvancedFilters(
   val dates = dateRangeFilters.filter { it in NOTE_DATE_FILTERS }.toSet()
   if (notebooks.isEmpty() && dates.isEmpty()) return items
   return items.filter { note ->
-    (notebooks.isEmpty() || noteMatchesNotebookFilter(note, notebooks)) &&
+    (notebooks.isEmpty() || noteMatchesNotebookFilter(note, notebooks, activeNotebookIds)) &&
       (dates.isEmpty() || noteDateFilterKey(note.updatedAt, now) in dates)
   }
 }
 
-private fun noteMatchesNotebookFilter(note: LocalNote, notebookFilterIds: Set<String>): Boolean {
-  val ids = noteNotebookIds(note)
+private fun noteMatchesNotebookFilter(
+  note: LocalNote,
+  notebookFilterIds: Set<String>,
+  activeNotebookIds: Set<String>?,
+): Boolean {
+  val ids = noteNotebookIds(note).filter { activeNotebookIds == null || it in activeNotebookIds }
   return (NOTE_FILTER_UNFILED_ID in notebookFilterIds && ids.isEmpty()) ||
     ids.any { it in notebookFilterIds }
 }
@@ -436,8 +453,24 @@ fun sortNotes(items: List<LocalNote>, sort: String): List<LocalNote> =
     "az" -> items.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { noteDisplayTitle(it) })
     "za" ->
       items.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { noteDisplayTitle(it) }).reversed()
-    else -> items.sortedByDescending { it.updatedAt }
+    "created-desc" ->
+      items.sortedWith(
+        compareByDescending<LocalNote> { sortInstant(it.createdAt) }
+          .thenByDescending { sortInstant(it.updatedAt) }
+      )
+    else -> items.sortedByDescending { sortInstant(it.updatedAt) }
   }
+
+// Compares instants, not strings: "12:00:00Z" and "12:00:00.100Z" sort wrongly as text because of
+// the differing fraction precision. Unparseable dates sort last.
+private fun sortInstant(iso: String): Instant =
+  runCatching { Instant.parse(iso) }.getOrDefault(Instant.MIN)
+
+/**
+ * The date a note is ordered and grouped by: creation when sorting by creation, else last update.
+ */
+fun noteSortDate(note: LocalNote, sort: String): String =
+  if (sort == "created-desc") note.createdAt else note.updatedAt
 
 fun groupNotesByDateRange(
   items: List<LocalNote>,
@@ -445,8 +478,8 @@ fun groupNotesByDateRange(
   now: Instant = Instant.now(),
 ): List<Pair<String, List<LocalNote>>> {
   if (items.isEmpty()) return emptyList()
-  if (sort != "date-desc") return listOf((if (sort == "az") "A-Z" else "Z-A") to items)
-  return groupNotesByLabel(items) { dateRangeLabel(it.updatedAt, now) }
+  if (sort == "az" || sort == "za") return listOf((if (sort == "az") "A-Z" else "Z-A") to items)
+  return groupNotesByLabel(items) { dateRangeLabel(noteSortDate(it, sort), now) }
 }
 
 fun groupNotes(
@@ -458,8 +491,8 @@ fun groupNotes(
   if (items.isEmpty()) return emptyList()
   return when (groupBy) {
     "none" -> listOf("" to items)
-    "month" -> groupNotesByLabel(items) { monthLabel(it.updatedAt) }
-    "year" -> groupNotesByLabel(items) { yearLabel(it.updatedAt) }
+    "month" -> groupNotesByLabel(items) { monthLabel(noteSortDate(it, sort)) }
+    "year" -> groupNotesByLabel(items) { yearLabel(noteSortDate(it, sort)) }
     else -> groupNotesByDateRange(items, sort, now)
   }
 }

@@ -3,6 +3,7 @@ package com.author
 import android.Manifest
 import android.app.Activity
 import android.app.KeyguardManager
+import android.content.ActivityNotFoundException
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -11,6 +12,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -18,17 +20,22 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.author.core.DOCX_MIME_TYPE
-import com.author.core.NotesRepository
 import com.author.ui.app.NotesApp
+import com.author.ui.state.DocumentPicker
 import com.author.ui.state.NotesController
 
 class MainActivity : ComponentActivity() {
+  private val notesViewModel: NotesViewModel by viewModels()
+
+  // The controller is missing only if secure storage could not be opened; results are dropped then.
+  private fun withController(block: (NotesController) -> Unit) {
+    if (::controller.isInitialized) block(controller)
+  }
+
   private lateinit var controller: NotesController
   private var appLockAuthenticating = false
 
@@ -38,50 +45,49 @@ class MainActivity : ComponentActivity() {
   private val exportLauncher =
     registerForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri: Uri?
       ->
-      controller.completeMarkdownExport(uri, contentResolver)
+      withController { it.completeMarkdownExport(uri, contentResolver) }
     }
 
   private val manuscriptDocxLauncher =
     registerForActivityResult(ActivityResultContracts.CreateDocument(DOCX_MIME_TYPE)) { uri: Uri? ->
-      controller.completeManuscriptDocx(uri, contentResolver)
+      withController { it.completeManuscriptDocx(uri, contentResolver) }
     }
 
   private val recoveryKitLauncher =
     registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) {
       uri: Uri? ->
-      controller.completeSignupRecoveryKitSave(uri, contentResolver)
+      withController { it.completeSignupRecoveryKitSave(uri, contentResolver) }
     }
 
   private val importLauncher =
     registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
-      controller.importMarkdownUris(uris, contentResolver)
+      withController { it.importMarkdownUris(uris, contentResolver) }
     }
 
   private val profileImageLauncher =
     registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
-      if (uri != null) controller.updateProfileImage(uri, contentResolver)
+      if (uri != null) withController { it.updateProfileImage(uri, contentResolver) }
     }
 
   private val appUnlockLauncher =
     registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
       appLockAuthenticating = false
       if (result.resultCode == Activity.RESULT_OK) {
-        controller.unlockApp()
+        withController { it.unlockApp() }
       } else {
-        controller.appLockAuthenticationFailed()
+        withController { it.appLockAuthenticationFailed() }
       }
     }
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    // Before any activity result can be delivered (results for a recreated activity arrive after
+    // onCreate), so the picker callbacks always find the controller.
+    notesViewModel.controller.getOrNull()?.let { controller = it }
     requestNotificationPermission()
     enableEdgeToEdge()
     setContent {
-      val scope = rememberCoroutineScope()
-      val controllerResult = remember {
-        runCatching { NotesController(NotesRepository(applicationContext), scope) }
-      }
-      val notesController = controllerResult.getOrNull()
+      val notesController = notesViewModel.controller.getOrNull()
       if (notesController == null) {
         Column(
           modifier = Modifier.fillMaxSize().padding(24.dp),
@@ -100,23 +106,29 @@ class MainActivity : ComponentActivity() {
         return@setContent
       }
 
-      controller = notesController
-      LaunchedEffect(Unit) { notesController.initialize() }
+      // Opens the picker for a file the controller prepared, in this (current) activity.
+      val documentRequest = notesController.documentRequest
+      LaunchedEffect(documentRequest) {
+        val request = notesController.takeDocumentRequest() ?: return@LaunchedEffect
+        try {
+          when (request.picker) {
+            DocumentPicker.MarkdownExport -> exportLauncher.launch(request.fileName)
+            DocumentPicker.RecoveryKit -> recoveryKitLauncher.launch(request.fileName)
+            DocumentPicker.ManuscriptDocx -> manuscriptDocxLauncher.launch(request.fileName)
+          }
+        } catch (error: ActivityNotFoundException) {
+          notesController.documentPickerUnavailable(request)
+        }
+      }
       NotesApp(
         controller = notesController,
-        onExport = { notebookIds ->
-          notesController.prepareMarkdownExport(notebookIds) { exportLauncher.launch(it) }
-        },
-        onSaveRecoveryKit = {
-          notesController.prepareSignupRecoveryKitSave { recoveryKitLauncher.launch(it) }
-        },
+        onExport = { notebookIds -> notesController.prepareMarkdownExport(notebookIds) },
+        onSaveRecoveryKit = { notesController.prepareSignupRecoveryKitSave() },
         onImport = {
           importLauncher.launch(arrayOf("text/markdown", "text/plain", "application/octet-stream"))
         },
         onPickProfileImage = { profileImageLauncher.launch("image/*") },
-        onSaveManuscriptDocx = {
-          notesController.prepareManuscriptDocx { manuscriptDocxLauncher.launch(it) }
-        },
+        onSaveManuscriptDocx = { notesController.prepareManuscriptDocx() },
         onUnlockApp = { requestAppUnlock() },
       )
     }
@@ -127,13 +139,6 @@ class MainActivity : ComponentActivity() {
     if (::controller.isInitialized) {
       controller.onAppBackgrounded()
       if (!appLockAuthenticating) controller.lockAppIfEnabled()
-    }
-  }
-
-  override fun onDestroy() {
-    super.onDestroy()
-    if (::controller.isInitialized) {
-      controller.close()
     }
   }
 

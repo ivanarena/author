@@ -85,11 +85,11 @@ export async function deleteNotebook(notebookId: string): Promise<void> {
 
       const assignedNotes = await localDb.notes.toArray();
       const updatedNotes = assignedNotes
+        // Trashed notes too: restoring one must not bring back a link to a
+        // notebook that no longer exists.
         .filter(
           (note) =>
-            !note.deletedAt &&
-            !note.trashedAt &&
-            noteNotebookIds(note).includes(notebookId)
+            !note.deletedAt && noteNotebookIds(note).includes(notebookId)
         )
         .map((note) => {
           const notebookIds = noteNotebookIds(note).filter(

@@ -16,6 +16,7 @@ export {
   clearStoredEncryptionKeyMaterial,
   commitEncryptionKeyMaterial,
   createRecoveryBundle,
+  wrapKeyringForPasswordAndRecovery,
   createRecoveryKit,
   getEncryptionKeyMaterial,
   getEncryptionKeyMaterialStorageMode,

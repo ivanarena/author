@@ -220,7 +220,15 @@ class NoteCrypto(
   fun prepareNewAccountKeyring(username: String, password: String): PreparedAccountKeyring {
     val keyMaterial =
       encodeKeyringMaterial(createKeyringMaterial("account", username.trim().lowercase()))
-    val passwordMaterial = keyMaterialFromPassword(username, password)
+    return prepareAccountKeyring(keyMaterial, keyMaterialFromPassword(username, password))
+  }
+
+  // The account keyring (password and new recovery wrap) for [keyMaterial], plus the matching
+  // recovery code and kit.
+  private fun prepareAccountKeyring(
+    keyMaterial: String,
+    passwordMaterial: String,
+  ): PreparedAccountKeyring {
     val recoveryCode = generateRecoveryCode()
     return PreparedAccountKeyring(
       keyMaterial = keyMaterial,
@@ -229,6 +237,18 @@ class NoteCrypto(
       recoveryKitJson = recoveryKitText(createRecoveryKit(keyMaterial, recoveryCode)),
     )
   }
+
+  /**
+   * A new recovery code and kit for the current key material, plus the account keyring that holds
+   * the new recovery wrap next to the password wrap. The server accepts the keyring only with a
+   * proof of the same password, so a wrong password cannot leave a broken password wrap behind.
+   */
+  fun prepareReplacementRecoveryKit(
+    keyMaterial: String,
+    username: String,
+    password: String,
+  ): PreparedAccountKeyring =
+    prepareAccountKeyring(keyMaterial, keyMaterialFromPassword(username, password))
 
   fun keyringMaterialFromWrapped(e2eeKeyring: String, username: String, password: String): String =
     unwrapKeyringMaterial(e2eeKeyring, keyMaterialFromPassword(username, password))
@@ -241,13 +261,7 @@ class NoteCrypto(
       encodeKeyringMaterial(
         createKeyringMaterial("account", username.trim().lowercase(), listOf(passwordMaterial))
       )
-    val recoveryCode = generateRecoveryCode()
-    return PreparedAccountKeyring(
-      keyMaterial = keyMaterial,
-      e2eeKeyring = wrapKeyringMaterial(keyMaterial, passwordMaterial, recoveryCode),
-      recoveryCode = recoveryCode,
-      recoveryKitJson = recoveryKitText(createRecoveryKit(keyMaterial, recoveryCode)),
-    )
+    return prepareAccountKeyring(keyMaterial, passwordMaterial)
   }
 
   fun restoreKeyringFromRecoveryKit(recoveryKitJson: String, recoveryCode: String): String {

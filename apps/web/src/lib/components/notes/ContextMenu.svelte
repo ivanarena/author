@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { moveMenuFocus } from './menu-keyboard';
   import {
     ArchiveRestore,
     Check,
@@ -7,6 +8,7 @@
     History,
     Pencil,
     Share2,
+    Star,
     Trash2,
     X
   } from '@lucide/svelte';
@@ -56,6 +58,26 @@
     return {};
   }
 
+  // The controller positions menus from an estimated size; measure the real
+  // one and pull the menu back inside the viewport.
+  // The parameter (the position style) only makes Svelte call update() when
+  // the menu moves.
+  function keepInViewport(node: HTMLElement, position: string) {
+    void position;
+    const clamp = () => {
+      node.style.removeProperty('translate');
+      const rect = node.getBoundingClientRect();
+      const margin = 8;
+      const dx = Math.min(0, window.innerWidth - margin - rect.right);
+      const dy = Math.min(0, window.innerHeight - margin - rect.bottom);
+      const x = Math.max(dx, margin - rect.left);
+      const y = Math.max(dy, margin - rect.top);
+      if (x || y) node.style.translate = `${x}px ${y}px`;
+    };
+    clamp();
+    return { update: clamp };
+  }
+
   /**
    * Keyboard access for a menu: focus its first item on open, move with the
    * arrow keys, and give focus back to where it came from on close.
@@ -74,19 +96,7 @@
     queueMicrotask(() => items()[0]?.focus({ preventScroll: true }));
 
     const handleKeydown = (event: KeyboardEvent) => {
-      if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
-      const list = items();
-      if (!list.length) return;
-      event.preventDefault();
-      const index = list.indexOf(document.activeElement as HTMLElement);
-      const next =
-        event.key === 'Home'
-          ? 0
-          : event.key === 'End'
-            ? list.length - 1
-            : (index + (event.key === 'ArrowDown' ? 1 : -1) + list.length) %
-              list.length;
-      list[next].focus();
+      moveMenuFocus(event, items());
     };
     node.addEventListener('keydown', handleKeydown);
 
@@ -114,6 +124,7 @@
     aria-label={`${contextNotebook.name} actions`}
     oncontextmenu={(event) => event.preventDefault()}
     use:menuFocus
+    use:keepInViewport={menuStyle}
   >
     <div class="context-metadata" role="group" aria-label="Notebook metadata">
       {#each model.contextNotebookMetadataRows(contextNotebook) as row}
@@ -167,6 +178,7 @@
     aria-label={`${noteDisplayTitle(contextNote)} actions`}
     oncontextmenu={(event) => event.preventDefault()}
     use:menuFocus
+    use:keepInViewport={menuStyle}
   >
     <div class="context-metadata" role="group" aria-label="Note metadata">
       {#each model.contextNoteMetadataRows(contextNote) as row}
@@ -203,10 +215,29 @@
         note={contextNote}
         notebooks={model.notebooks}
         label="Notebook links"
-        heading="Notebook"
+        heading="Notebooks"
         variant="context"
         onAssign={model.contextAssignNotebookForNote}
       />
+      <!-- Favorites here too: on phones the compact row has only a More button. -->
+      <button
+        role="menuitem"
+        onclick={(event) => {
+          event.stopPropagation();
+          void model.contextToggleFavorite(contextNote);
+        }}
+      >
+        <Star
+          size={14}
+          strokeWidth={1.8}
+          fill={contextNote.isFavorite ? 'currentColor' : 'none'}
+        />
+        <span
+          >{contextNote.isFavorite
+            ? 'Remove from Favorites'
+            : 'Add to Favorites'}</span
+        >
+      </button>
       <button
         role="menuitem"
         onclick={(event) => {

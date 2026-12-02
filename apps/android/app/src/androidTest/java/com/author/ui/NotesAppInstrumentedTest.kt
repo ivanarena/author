@@ -580,7 +580,10 @@ class NotesAppInstrumentedTest {
 
     compose.onNodeWithTag("note-body-field").assertTextEquals(note.body)
     compose.runOnIdle {
-      if (bulk) controller.deleteSelectedPermanently() else controller.deleteNotePermanently(note)
+      // As confirmed in the dialog: the trash revision shown.
+      val trashedAt = note.trashedAt!!
+      if (bulk) controller.deleteSelectedPermanently(mapOf(note.id to trashedAt))
+      else controller.deleteNotePermanently(note, trashedAt)
     }
     compose.waitUntil(timeoutMillis = SAVE_TIMEOUT_MS) {
       repository.loadWorkspaceSnapshot().trash.none { it.id == note.id }
@@ -1050,10 +1053,13 @@ class NotesAppInstrumentedTest {
         controller = controller,
         onExport = {},
         onImport = {},
-        onSaveManuscriptDocx = {
-          controller.prepareManuscriptDocx { fileName -> requestedFile.set(fileName) }
-        },
+        onSaveManuscriptDocx = { controller.prepareManuscriptDocx() },
       )
+      // Stands in for the activity's file picker.
+      val documentRequest = controller.documentRequest
+      LaunchedEffect(documentRequest) {
+        controller.takeDocumentRequest()?.let { requestedFile.set(it.fileName) }
+      }
     }
 
     // Long-press the notebook: counts ("* * *" is not a word) and the export action.

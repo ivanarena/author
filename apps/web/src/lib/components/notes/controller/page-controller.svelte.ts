@@ -22,7 +22,11 @@ import {
   recordDebugLog,
   type DebugLogEntry
 } from '$lib/client/debug-log';
-import { noteNotebookIds, normalizeNotebookName } from '$lib/client/note-utils';
+import {
+  noteDisplayTitle,
+  noteNotebookIds,
+  normalizeNotebookName
+} from '$lib/client/note-utils';
 import {
   clearStoredSession,
   ensureLocalNotesEncrypted,
@@ -74,6 +78,9 @@ import {
 } from './copy';
 import type {
   AppNotification,
+  ConfirmDialogModel,
+  ConfirmRequest,
+  NotificationAction,
   ArchiveOperation,
   AuthMode,
   ConflictChoice,
@@ -130,6 +137,7 @@ export type {
   AppNotification,
   ArchiveOperation,
   AuthMode,
+  ConfirmDialogModel,
   ConflictChoice,
   ConflictDialogModel,
   ContextMenuModel,
@@ -169,10 +177,18 @@ export class NotesPageController
     ContextMenuModel,
     ManuscriptExportDialogModel,
     ConflictDialogModel,
+    ConfirmDialogModel,
     NotificationStackModel
 {
   notes = $state<LocalNote[]>([]);
   notebooks = $state<LocalNotebook[]>([]);
+  activeNotebookIds = $derived(
+    new Set(
+      this.notebooks
+        .filter((notebook) => !notebook.deletedAt)
+        .map((notebook) => notebook.id)
+    )
+  );
   trash = $state<LocalNote[]>([]);
   devices = $state<Device[]>([]);
   conflicts = $state<LocalConflict[]>([]);
@@ -193,6 +209,9 @@ export class NotesPageController
   isSyncing = $state(false);
   isLoggingIn = $state(false);
   isAccountBusy = $state(false);
+  // Set while signing out: the editor is read-only so no edit can arrive
+  // after the last save was taken and before the key is cleared.
+  isLocking = $state(false);
   hasToken = $state(false);
   accountUsername = $state('');
   accountEmail = $state('');
@@ -211,6 +230,8 @@ export class NotesPageController
   signupRecoveryMessage = $state('');
   accountProfileEditing = $state(false);
   accountPasswordEditing = $state(false);
+  accountRecoveryEditing = $state(false);
+  recoveryPasswordValue = $state('');
   accountTotpEditing = $state(false);
   accountTotpSecret = $state('');
   accountTotpUrl = $state('');
@@ -259,6 +280,7 @@ export class NotesPageController
   editorLineHeight = $state(1.75);
   currentTime = $state(new Date());
   menusOpen = $state(false);
+  sessionGeneration = 0;
   accountMenuOpen = $state(false);
   isImporting = $state(false);
   archiveOperation = $state<ArchiveOperation | null>(null);
@@ -280,6 +302,8 @@ export class NotesPageController
   settingsSection = $state<SettingsSection>('account');
   settingsOpen = $state(false);
   contextMenu = $state<ContextMenuState>(null);
+  confirmRequest = $state<ConfirmRequest | null>(null);
+  private confirmResolve: ((confirmed: boolean) => void) | null = null;
   undoStack = $state<EditorSnapshot[]>([]);
   redoStack = $state<EditorSnapshot[]>([]);
   lastSyncPass = $state({
@@ -313,7 +337,6 @@ export class NotesPageController
   readonly editorFontOptions = EDITOR_FONT_OPTIONS;
 
   saveTimer: ReturnType<typeof setTimeout> | null = null;
-  saveInFlight: Promise<void> | null = null;
   pendingSaveNoteId: string | null = null;
   autoSyncTimer: ReturnType<typeof setTimeout> | null = null;
   autoSyncWaitStartedAt: number | null = null;
@@ -329,7 +352,7 @@ export class NotesPageController
   accountMenuCloseTimer: ReturnType<typeof setTimeout> | null = null;
   remoteStatusTimer: ReturnType<typeof setTimeout> | null = null;
   private notificationTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  draftCreatePromise: Promise<LocalNote> | null = null;
+  private notificationActions = new Map<string, NotificationAction>();
   editorSessionId = 0;
   private adjacentNoteNavigationPending = false;
   private gestureNoteOrderIds: string[] = [];
@@ -338,7 +361,12 @@ export class NotesPageController
   lastHistorySnapshot: EditorSnapshot = { title: '', body: '' };
 
   filteredNotes = $derived(
-    filterNotesForView(this.notes, this.trash, this.filterId)
+    filterNotesForView(
+      this.notes,
+      this.trash,
+      this.filterId,
+      this.activeNotebookIds
+    )
   );
   searchedNotes = $derived(
     filterNotesBySearch(this.filteredNotes, this.searchValue)
@@ -375,7 +403,9 @@ export class NotesPageController
   favoriteCount = $derived(this.notes.filter((note) => note.isFavorite).length);
   wordCount = $derived(countWords(`${this.titleValue} ${this.bodyValue}`));
   activeConflict = $derived(this.conflicts[0] ?? null);
-  notebookCounts = $derived(countNotesByNotebook(this.notes));
+  notebookCounts = $derived(
+    countNotesByNotebook(this.notes, this.activeNotebookIds)
+  );
   unfiledCount = $derived(this.notebookCounts.get('') ?? 0);
   syncIndicator = $derived(
     syncIndicatorState({
@@ -481,16 +511,21 @@ export class NotesPageController
     this.selectedNote
       ? editorMetadataRowsForNote(
           this.selectedNote,
-          this.deviceName(this.selectedNote.deviceId)
+          this.deviceName(this.selectedNote.deviceId),
+          this.hasToken
         )
       : [{ label: 'Status', value: 'Unsaved draft' }]
   );
   isArchiveBusy = $derived(Boolean(this.archiveOperation) || this.isImporting);
   canUndoEditor = $derived(
-    this.undoStack.length > 0 && !this.selectedNote?.trashedAt
+    this.undoStack.length > 0 &&
+      !this.selectedNote?.trashedAt &&
+      !this.isLocking
   );
   canRedoEditor = $derived(
-    this.redoStack.length > 0 && !this.selectedNote?.trashedAt
+    this.redoStack.length > 0 &&
+      !this.selectedNote?.trashedAt &&
+      !this.isLocking
   );
   editorFontCss = $derived(getEditorFontCss(this.editorFont));
   selectedHistorySnapshot = $derived(
@@ -551,6 +586,7 @@ export class NotesPageController
         this.handleVisibilityChange
       );
       window.addEventListener('pagehide', this.handlePageHide);
+      window.addEventListener('beforeunload', this.handleBeforeUnload);
       window.addEventListener('blur', this.handleWindowBlur);
       const stopWatchingSystemTheme = watchSystemTheme((theme) => {
         this.resolvedTheme = theme;
@@ -560,7 +596,7 @@ export class NotesPageController
 
       return () => {
         clearInterval(clock);
-        void this.flushPendingSave();
+        void this.flushPendingSaveInBackground();
         if (this.menuCloseTimer) clearTimeout(this.menuCloseTimer);
         if (this.accountMenuCloseTimer)
           clearTimeout(this.accountMenuCloseTimer);
@@ -577,6 +613,7 @@ export class NotesPageController
           this.handleVisibilityChange
         );
         window.removeEventListener('pagehide', this.handlePageHide);
+        window.removeEventListener('beforeunload', this.handleBeforeUnload);
         window.removeEventListener('blur', this.handleWindowBlur);
         window.removeEventListener(
           debugLogUpdatedEventName(),
@@ -612,17 +649,28 @@ export class NotesPageController
       return;
     }
 
-    void this.flushPendingSave().then(() => this.scheduleAutomaticSync());
+    void this.flushPendingSaveInBackground().then(() =>
+      this.scheduleAutomaticSync()
+    );
   };
 
   handlePageHide = () => {
-    void this.flushPendingSave();
+    void this.flushPendingSaveInBackground();
+  };
+
+  // Asks before leaving only in the few milliseconds after an edit while its
+  // encrypted recovery copy is still being written; otherwise leaves silently.
+  handleBeforeUnload = (event: BeforeUnloadEvent) => {
+    if (!editorActions.hasUndurableEdits()) return;
+    void this.flushPendingSaveInBackground();
+    event.preventDefault();
+    event.returnValue = '';
   };
 
   handleWindowBlur = () => {
     // Save now; the save schedules the usual debounced sync, so leaving the
     // window does not add a sync of its own.
-    void this.flushPendingSave();
+    void this.flushPendingSaveInBackground();
   };
 
   /**
@@ -671,7 +719,7 @@ export class NotesPageController
       !this.loginOpen
     ) {
       event.preventDefault();
-      void this.focusSearch();
+      void this.focusNoteSearch();
       return;
     }
 
@@ -697,6 +745,43 @@ export class NotesPageController
     }
 
     if (event.key !== 'Escape') return;
+    // A notebook picker inside the list is the top layer: close only it and
+    // return focus to the button that opened it.
+    if (this.selectedNotebookMenuOpen || this.linkingNoteId) {
+      const trigger = this.selectedNotebookMenuOpen
+        ? document.querySelector<HTMLElement>(
+            'button[aria-label="Move selected to notebook"]'
+          )
+        : document.querySelector<HTMLElement>(
+            `.note-row[data-note-id="${CSS.escape(this.linkingNoteId ?? '')}"] button[aria-label="Notebooks"]`
+          );
+      this.closeNotebookMenus();
+      trigger?.focus();
+      return;
+    }
+    // Escape closes the topmost layer; the navigation dock only when nothing
+    // sits above it.
+    const layerOpen = Boolean(
+      this.contextMenu ||
+      this.accountMenuOpen ||
+      this.historyOpen ||
+      this.manuscriptNotebookId ||
+      this.settingsOpen ||
+      this.loginOpen
+    );
+    if (!layerOpen && this.menusOpen) {
+      const focused =
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+      this.closeMenus();
+      // Keep keyboard focus on the menu button instead of dropping it to the
+      // page.
+      const trigger = document.querySelector<HTMLElement>('.menu-trigger');
+      if (trigger && focused?.closest('.menu-dock') && focused !== trigger) {
+        trigger.focus();
+      }
+    }
     this.closeContextMenu();
     this.closeAccountMenu();
     this.closeNoteHistory();
@@ -746,13 +831,16 @@ export class NotesPageController
   navigateAdjacentNote = async (direction: -1 | 1) => {
     if (this.adjacentNoteNavigationPending) return;
     const selectedNoteId = this.selectedNote?.id ?? null;
-    const context = `${this.filterId}\0${this.searchValue}\0${this.noteSort}`;
+    const context = `${this.filterId}\0${this.searchValue}\0${this.noteSort}\0${this.noteGroup}`;
     if (
       context !== this.gestureNoteOrderContext ||
       !selectedNoteId ||
       !this.gestureNoteOrderIds.includes(selectedNoteId)
     ) {
-      this.gestureNoteOrderIds = this.visibleNotes.map((note) => note.id);
+      // The order on screen: grouping can rearrange the sorted notes.
+      this.gestureNoteOrderIds = this.visibleNoteGroups.flatMap((group) =>
+        group.notes.map((note) => note.id)
+      );
       this.gestureNoteOrderContext = context;
     }
 
@@ -854,10 +942,15 @@ export class NotesPageController
   };
 
   closeSettings = () => {
+    // Never keep a typed password around once its form is out of sight.
+    accountActions.cancelRecoveryKitDownload(this);
     uiActions.closeSettings(this);
   };
 
   setSettingsSection = (section: SettingsSection) => {
+    if (section !== this.settingsSection) {
+      accountActions.cancelRecoveryKitDownload(this);
+    }
     uiActions.setSettingsSection(this, section);
   };
 
@@ -911,10 +1004,6 @@ export class NotesPageController
     }
   };
 
-  changeSort = (event: Event) => {
-    uiActions.changeSort(this, event);
-  };
-
   setNoteSort = (sort: NoteSort) => {
     uiActions.setNoteSort(this, sort);
   };
@@ -959,8 +1048,42 @@ export class NotesPageController
     await libraryActions.restoreSelectedNotes(this);
   };
 
+  // Resolves with the user's answer from ConfirmDialog. A newer request
+  // cancels an unanswered one.
+  confirmAction = (request: ConfirmRequest): Promise<boolean> => {
+    this.confirmResolve?.(false);
+    this.confirmRequest = request;
+    return new Promise((resolve) => {
+      this.confirmResolve = resolve;
+    });
+  };
+
+  answerConfirm = (confirmed: boolean) => {
+    const resolve = this.confirmResolve;
+    this.confirmResolve = null;
+    this.confirmRequest = null;
+    resolve?.(confirmed);
+  };
+
   deleteSelectedNotesPermanently = async () => {
-    await libraryActions.deleteSelectedNotesPermanently(this);
+    const count = this.selectedTrashedNoteCount;
+    if (!count) return;
+    // What the user is shown and confirms: these trash revisions only.
+    const shown = new Map(
+      this.selectedNotes.flatMap((note) =>
+        note.trashedAt ? [[note.id, note.trashedAt] as const] : []
+      )
+    );
+    const confirmed = await this.confirmAction({
+      title:
+        count === 1
+          ? 'Delete note permanently?'
+          : `Delete ${count} notes permanently?`,
+      message: 'This cannot be undone.',
+      confirmLabel: 'Delete permanently'
+    });
+    if (!confirmed) return;
+    await libraryActions.deleteSelectedNotesPermanently(this, shown);
   };
 
   toggleCompactView = () => {
@@ -1009,6 +1132,17 @@ export class NotesPageController
 
   openEditorContext = (event: MouseEvent) => {
     if (!this.selectedNote) return;
+    // The title and body keep the browser's own menu (cut, copy, paste,
+    // spelling); the note menu opens from the rest of the editor and from the
+    // toolbar's Note actions button.
+    const target = event.target;
+    if (
+      event.shiftKey ||
+      target instanceof HTMLInputElement ||
+      target instanceof HTMLTextAreaElement
+    ) {
+      return;
+    }
     event.preventDefault();
     event.stopPropagation();
     this.contextMenu = this.positionContextMenu({
@@ -1116,7 +1250,8 @@ export class NotesPageController
     metadataRowsForNote(
       note,
       countWords(`${note.title} ${note.body}`),
-      this.deviceName(note.deviceId)
+      this.deviceName(note.deviceId),
+      this.hasToken
     );
 
   contextAssignNotebookForNote = async (
@@ -1181,11 +1316,24 @@ export class NotesPageController
     await libraryActions.toggleNoteFavorite(this, note);
   };
 
+  contextToggleFavorite = async (note: LocalNote) => {
+    this.closeContextMenu();
+    await libraryActions.toggleNoteFavorite(this, note);
+  };
+
   restoreNoteFromRow = async (note: LocalNote) => {
     await libraryActions.restoreNoteFromRow(this, note);
   };
 
   deleteNotePermanentlyFromRow = async (note: LocalNote) => {
+    const confirmed = await this.confirmAction({
+      title: 'Delete note permanently?',
+      message: `“${noteDisplayTitle(note)}” will be deleted. This cannot be undone.`,
+      confirmLabel: 'Delete permanently'
+    });
+    if (!confirmed) return;
+    // Deletes the trash revision that was confirmed; a note restored (or
+    // trashed again) while asking is kept.
     await libraryActions.deleteNotePermanentlyFromRow(this, note);
   };
 
@@ -1315,6 +1463,14 @@ export class NotesPageController
     await accountActions.downloadRecoveryKit(this);
   };
 
+  startRecoveryKitDownload = () => {
+    accountActions.startRecoveryKitDownload(this);
+  };
+
+  cancelRecoveryKitDownload = () => {
+    accountActions.cancelRecoveryKitDownload(this);
+  };
+
   showSignupRecoveryPrompt = (
     recoveryCode: string,
     recoveryKitText: string
@@ -1439,6 +1595,7 @@ export class NotesPageController
       }
       await ensureLocalNotesEncrypted();
       await this.refresh();
+      await editorActions.replayFailedEditorWrites(this);
       if (!(await editorActions.restoreEditorRecovery(this))) {
         this.openDraftNote();
       }
@@ -1501,7 +1658,14 @@ export class NotesPageController
     await syncActions.resumeOnlineSession(this, token);
   };
 
+  private refreshSeq = 0;
+  private appliedRefreshSeq = 0;
+
   refresh = async () => {
+    const generation = this.sessionGeneration;
+    const editorSession = this.editorSessionId;
+    const editorChanges = editorActions.editorChangeCount();
+    const refreshSeq = ++this.refreshSeq;
     try {
       const [
         notes,
@@ -1525,6 +1689,12 @@ export class NotesPageController
         loadSyncDebugInfo()
       ]);
 
+      // Signed out (and locked) while reading: these decrypted notes belong
+      // to the old session and must not be shown.
+      if (this.sessionGeneration !== generation) return;
+      // A refresh that started later has already shown newer data.
+      if (refreshSeq < this.appliedRefreshSeq) return;
+      this.appliedRefreshSeq = refreshSeq;
       this.notes = notes;
       this.notebooks = notebooks;
       this.trash = trash;
@@ -1538,6 +1708,13 @@ export class NotesPageController
       this.lastSyncPass = lastSyncPass;
       this.syncDebugInfo = syncDebugInfo;
       this.refreshSelectedNote(notes, trash);
+      if (this.selectedNote && this.editorSessionId === editorSession) {
+        editorActions.showStoredNoteText(
+          this,
+          this.selectedNote,
+          editorChanges
+        );
+      }
       this.pruneSelectedNotes(notes, trash);
     } catch (error) {
       recordDebugLog({
@@ -1591,8 +1768,21 @@ export class NotesPageController
     }
   };
 
+  fileDraftInNotebook = (session: number, notebookId: string) => {
+    editorActions.fileDraftInNotebook(this, session, notebookId);
+  };
+
+  draftNoteId = (session: number) => editorActions.draftNoteId(session);
+
   flushPendingSave = async () => {
     await editorActions.flushPendingSave(this);
+  };
+
+  // For flushes nobody awaits: a failure is shown (not left unhandled).
+  private flushPendingSaveInBackground = async () => {
+    await editorActions
+      .flushPendingSave(this, { reportFailure: true })
+      .catch(() => undefined);
   };
 
   openDraftNote = () => {
@@ -1629,7 +1819,10 @@ export class NotesPageController
     this.historyModal?.focus({ preventScroll: true });
   };
 
-  private focusSearch = async () => {
+  // Opens the note list first: its search field cannot take focus while the
+  // list is hidden (Ctrl/Cmd+K from the editor, keyboard activation).
+  focusNoteSearch = async () => {
+    this.openMenus();
     await tick();
     this.searchInput?.focus({ preventScroll: true });
     this.searchInput?.select();
@@ -1644,7 +1837,9 @@ export class NotesPageController
     document.body.append(anchor);
     anchor.click();
     anchor.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 0);
+    // Revoking right away can cancel a download the browser has not started
+    // reading yet (FileSaver.js waits 40s for the same reason).
+    window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
   };
 
   shareNotePayload = async ({
@@ -1700,6 +1895,10 @@ export class NotesPageController
     );
   };
 
+  flushPendingSaveOrThrow = async () => {
+    await editorActions.flushPendingSaveOrThrow(this);
+  };
+
   clearLocalSession = ({
     accountMessage = '',
     clearEncryptionKeyMaterial = false,
@@ -1711,6 +1910,11 @@ export class NotesPageController
     openLogin?: boolean;
     syncMessage?: string;
   } = {}) => {
+    // Work started under the old session (e.g. a sync pass) checks this and
+    // drops its results.
+    this.sessionGeneration += 1;
+    // A pending confirmation would sit above (and block) the sign-in dialog.
+    this.answerConfirm(false);
     clearStoredSession({ clearEncryptionKeyMaterial });
     this.hasToken = false;
     this.accountUsername = '';
@@ -1730,6 +1934,8 @@ export class NotesPageController
     this.signupRecoveryMessage = '';
     this.accountProfileEditing = false;
     this.accountPasswordEditing = false;
+    this.accountRecoveryEditing = false;
+    this.recoveryPasswordValue = '';
     this.accountTotpEditing = false;
     this.accountDeleteEditing = false;
     this.accountTotpSecret = '';
@@ -1780,18 +1986,45 @@ export class NotesPageController
     const timer = this.notificationTimers.get(id);
     if (timer) clearTimeout(timer);
     this.notificationTimers.delete(id);
+    this.notificationActions.delete(id);
     this.notifications = this.notifications.filter(
       (notification) => notification.id !== id
     );
   };
 
-  notify = (kind: AppNotification['kind'], title: string, message = '') => {
+  runNotificationAction = async (id: string) => {
+    const action = this.notificationActions.get(id);
+    this.dismissNotification(id);
+    if (!action) return;
+    try {
+      await action.run();
+    } catch (error) {
+      this.notify(
+        'error',
+        `${action.label} failed`,
+        error instanceof Error ? error.message : 'Please try again'
+      );
+    }
+  };
+
+  notify = (
+    kind: AppNotification['kind'],
+    title: string,
+    message = '',
+    action?: NotificationAction
+  ) => {
     const id = crypto.randomUUID();
+    if (action) this.notificationActions.set(id, action);
+    // At most three on screen: the oldest go, with their timers and actions.
+    for (const evicted of this.notifications.slice(0, -2)) {
+      this.dismissNotification(evicted.id);
+    }
     this.notifications = [
-      ...this.notifications.slice(-2),
-      { id, kind, title, message }
+      ...this.notifications,
+      { id, kind, title, message, actionLabel: action?.label }
     ];
-    const duration = kind === 'error' ? 7000 : 4200;
+    // Leave time to reach an action such as Undo.
+    const duration = kind === 'error' || action ? 7000 : 4200;
     const timer = setTimeout(() => {
       this.dismissNotification(id);
     }, duration);

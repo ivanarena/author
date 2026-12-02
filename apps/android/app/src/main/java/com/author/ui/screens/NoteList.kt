@@ -3,10 +3,8 @@ package com.author.ui.screens
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -17,7 +15,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -32,10 +29,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Sort
 import androidx.compose.material.icons.outlined.Book
-import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Checklist
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.RestoreFromTrash
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Star
@@ -47,6 +45,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -60,14 +59,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.author.core.LocalNote
@@ -80,6 +76,7 @@ import com.author.core.formatListDate
 import com.author.core.noteDisplayTitle
 import com.author.core.noteNotebookIds
 import com.author.core.notePreview
+import com.author.core.noteSortDate
 import com.author.core.relativeAge
 import com.author.ui.common.*
 import com.author.ui.state.*
@@ -101,18 +98,33 @@ private val NoteListMetaTextSize = 10.5.sp
 
 @Composable
 internal fun NoteListPanel(controller: NotesController, modifier: Modifier = Modifier) {
-  Column(
-    modifier.padding(horizontal = pageHorizontalPadding(), vertical = 4.dp),
-    verticalArrangement = Arrangement.spacedBy(8.dp),
-  ) {
-    AnimatedVisibility(
-      visible = controller.noteSelectionMode || controller.selectedNoteIds.isNotEmpty(),
-      enter = expandVertically(appTween(AppMotion.Medium)),
-      exit = shrinkVertically(appTween(AppMotion.Medium)),
+  // The scroll position survives opening a note, but a different list (filter, search or order)
+  // starts at the top instead of inheriting an index from the previous one.
+  val listContext =
+    listOf(
+        controller.filterId,
+        controller.searchValue,
+        controller.noteSort,
+        controller.noteGroup,
+        controller.noteFilterNotebookIds.sorted().joinToString(","),
+        controller.noteFilterDateRanges.sorted().joinToString(","),
+      )
+      .joinToString("\u0000")
+  SideEffect {
+    val previous = controller.noteListContext
+    if (previous == listContext) return@SideEffect
+    controller.noteListContext = listContext
+    // Applied on the next measure, so the old position is never drawn for the new list.
+    if (previous != null) controller.noteListState.requestScrollToItem(0)
+  }
+  Column(modifier.padding(horizontal = pageHorizontalPadding())) {
+    LazyColumn(
+      Modifier.weight(1f),
+      state = controller.noteListState,
+      // Room below the last row so the floating "New note" button never covers it.
+      contentPadding = PaddingValues(top = 4.dp, bottom = 96.dp),
+      verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-      SelectionToolbar(controller)
-    }
-    LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
       controller.visibleGroups.forEachIndexed { groupIndex, (label, groupNotes) ->
         if (groupNotes.isNotEmpty()) {
           if (groupIndex > 0) {
@@ -130,7 +142,8 @@ internal fun NoteListPanel(controller: NotesController, modifier: Modifier = Mod
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.46f),
                 fontSize = AppTextSize.Debug,
                 fontWeight = FontWeight.Bold,
-                modifier = Modifier.padding(top = 6.dp, bottom = 2.dp, start = 8.dp),
+                // Aligned with the note titles (row padding 12dp + content padding 4dp).
+                modifier = Modifier.padding(top = 6.dp, bottom = 2.dp, start = 16.dp),
               )
             }
           }
@@ -152,79 +165,50 @@ internal fun NoteListPanel(controller: NotesController, modifier: Modifier = Mod
   }
 }
 
+/**
+ * Replaces the notes toolbar while notes are selected, so the list does not shift down. The bulk
+ * actions menu drops down from the "More" button here instead of covering the selection controls.
+ */
 @Composable
-private fun SelectionToolbar(controller: NotesController) {
+internal fun NoteSelectionBar(controller: NotesController, modifier: Modifier = Modifier) {
   val selectedCount = controller.selectedNoteIds.size
   val allVisibleSelected =
     controller.visibleNotes.isNotEmpty() &&
       controller.visibleNotes.all { controller.selectedNoteIds.contains(it.id) }
 
-  Surface(
-    modifier = Modifier.fillMaxWidth(),
-    shape = AppShape.ControlLarge,
-    color =
-      if (selectedCount > 0) MaterialTheme.colorScheme.primary.copy(alpha = 0.08f) else rowColor(),
-    border = BorderStroke(1.dp, appDividerColor().copy(alpha = 0.68f)),
-    tonalElevation = 0.dp,
-    shadowElevation = 0.dp,
+  Row(
+    modifier,
+    horizontalArrangement = Arrangement.spacedBy(8.dp),
+    verticalAlignment = Alignment.CenterVertically,
   ) {
-    Row(
-      Modifier.heightIn(min = 44.dp).padding(start = 12.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
-      horizontalArrangement = Arrangement.spacedBy(8.dp),
-      verticalAlignment = Alignment.CenterVertically,
+    GlassIcon(Icons.Outlined.Close, "Clear selection") { controller.clearSelection() }
+    Text(
+      if (selectedCount == 0) "Select notes" else "$selectedCount selected",
+      modifier = Modifier.weight(1f),
+      color = MaterialTheme.colorScheme.onSurface,
+      fontSize = AppTextSize.Body,
+      fontWeight = FontWeight.SemiBold,
+      maxLines = 1,
+    )
+    GlassIcon(
+      Icons.Outlined.Checklist,
+      if (allVisibleSelected) "Clear visible selection" else "Select all visible notes",
+      active = allVisibleSelected,
+      enabled = controller.visibleNotes.isNotEmpty(),
     ) {
-      Text(
-        if (selectedCount == 0) "Select notes" else "$selectedCount selected",
-        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f),
-        fontSize = AppTextSize.Label,
-        fontWeight = FontWeight.SemiBold,
-      )
-      Spacer(Modifier.weight(1f))
-      SelectionActionButton(
-        icon = Icons.Outlined.Check,
-        contentDescription =
-          if (allVisibleSelected) "Clear visible selection" else "Select all visible notes",
-        active = allVisibleSelected,
-        enabled = controller.visibleNotes.isNotEmpty(),
-      ) {
-        controller.toggleAllVisible(!allVisibleSelected)
-      }
-      SelectionActionButton(
-        icon = Icons.Outlined.Close,
-        contentDescription = "Clear selection",
-        onClick = { controller.clearSelection() },
-      )
+      controller.toggleAllVisible(!allVisibleSelected)
     }
-  }
-}
-
-@Composable
-private fun SelectionActionButton(
-  icon: ImageVector,
-  contentDescription: String,
-  active: Boolean = false,
-  enabled: Boolean = true,
-  onClick: () -> Unit,
-) {
-  Surface(
-    modifier =
-      Modifier.size(36.dp).clip(AppShape.Control).clickable(enabled = enabled, onClick = onClick),
-    shape = AppShape.Control,
-    color = contrastControlColor(active = active, enabled = enabled),
-    border =
-      if (active && enabled) {
-        BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.75f))
-      } else null,
-    tonalElevation = 0.dp,
-    shadowElevation = 0.dp,
-  ) {
-    Box(contentAlignment = Alignment.Center) {
-      Icon(
-        icon,
-        contentDescription,
-        modifier = Modifier.size(18.dp),
-        tint = contrastControlContentColor(active = active, enabled = enabled),
-      )
+    Box {
+      GlassIcon(Icons.Outlined.MoreVert, "Selected note actions", enabled = selectedCount > 0) {
+        controller.bulkMenuOpen = true
+      }
+      AppDropdownMenu(
+        expanded = controller.bulkMenuOpen && selectedCount > 0,
+        onDismissRequest = { controller.bulkMenuOpen = false },
+        modifier = Modifier.width(252.dp),
+      ) {
+        BulkActionsMenuContent(controller) { controller.bulkMenuOpen = false }
+      }
     }
   }
 }
@@ -338,7 +322,7 @@ internal fun NotesSortButton(controller: NotesController) {
   Box {
     SearchControlButton(
       icon = Icons.AutoMirrored.Outlined.Sort,
-      contentDescription = "Sort notes",
+      contentDescription = if (active) "Sort notes, custom order or filter on" else "Sort notes",
       active = active,
       onClick = { open = true },
     )
@@ -356,7 +340,8 @@ private fun SearchControlButton(
   Surface(
     modifier = Modifier.size(44.dp).clip(AppShape.ControlLarge).clickable(onClick = onClick),
     shape = AppShape.ControlLarge,
-    color = Color.Transparent,
+    // A tint alone is invisible in themes whose primary is close to the text colour.
+    color = if (active) contrastControlColor(active = true) else Color.Transparent,
     tonalElevation = 0.dp,
     shadowElevation = 0.dp,
   ) {
@@ -366,7 +351,7 @@ private fun SearchControlButton(
         contentDescription,
         modifier = Modifier.size(21.dp),
         tint =
-          if (active) MaterialTheme.colorScheme.primary
+          if (active) contrastControlContentColor(active = true)
           else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f),
       )
     }
@@ -427,20 +412,21 @@ private fun NoteSortModal(controller: NotesController, onDismiss: () -> Unit) {
       Modifier.fillMaxWidth().heightIn(max = 520.dp).verticalScroll(rememberScrollState()),
       verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-      DropdownSectionLabel("Sort")
-      SortOptionRow("date-desc", "Newest first", controller)
+      ModalSectionLabel("Sort")
+      SortOptionRow("date-desc", "Recently updated", controller)
+      SortOptionRow("created-desc", "Recently created", controller)
       SortOptionRow("az", "A-Z", controller)
       SortOptionRow("za", "Z-A", controller)
 
       AppHorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
-      DropdownSectionLabel("Group")
+      ModalSectionLabel("Group")
       GroupOptionRow("smart", "Recent ranges", controller)
       GroupOptionRow("month", "Month", controller)
       GroupOptionRow("year", "Year", controller)
       GroupOptionRow("none", "None", controller)
 
       AppHorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
-      DropdownSectionLabel("Updated")
+      ModalSectionLabel("Updated")
       noteDateFilterOptions.forEach { (range, label) ->
         FilterOptionRow(
           label = label,
@@ -526,7 +512,7 @@ private fun BulkActionsMenuContent(controller: NotesController, onDismiss: () ->
       leadingIcon = { Icon(Icons.Outlined.Delete, null, modifier = Modifier.size(18.dp)) },
       onClick = {
         onDismiss()
-        controller.deleteSelectedPermanently()
+        controller.requestDeleteSelectedPermanently()
       },
     )
   }
@@ -547,30 +533,36 @@ private fun NoteRow(controller: NotesController, note: LocalNote) {
   val active = controller.selectedNote?.id == note.id
   val selected = controller.selectedNoteIds.contains(note.id)
   val selecting = controller.noteSelectionMode || controller.selectedNoteIds.isNotEmpty()
-  var menuOpen by remember(note.id) { mutableStateOf(false) }
-  var menuMode by remember(note.id) { mutableStateOf("note") }
-  val highlighted = active || selected
-  val bulkMenuWidth = 252.dp
-  val windowWidth =
-    with(LocalDensity.current) { LocalWindowInfo.current.containerSize.width.toDp() }
-  val bulkMenuOffset =
-    (windowWidth - bulkMenuWidth - pageHorizontalPadding() * 2).coerceAtLeast(0.dp)
+  // Selected rows get the accent; the open note keeps the neutral highlight, and only outside
+  // selection mode, so the two states never look the same.
+  val showActive = active && !selecting
   val titleColor by
     animateColorAsState(
       targetValue =
-        if (highlighted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+        if (selected || showActive) MaterialTheme.colorScheme.primary
+        else MaterialTheme.colorScheme.onSurface,
       animationSpec = appTween(AppMotion.Medium),
       label = "note-title-selection",
     )
   val rowBackground by
     animateColorAsState(
-      targetValue = if (highlighted) rowColor(active = true) else Color.Transparent,
+      targetValue =
+        when {
+          selected -> MaterialTheme.colorScheme.primary.copy(alpha = 0.10f)
+          showActive -> rowColor(active = true)
+          else -> Color.Transparent
+        },
       animationSpec = appTween(AppMotion.Medium),
       label = "note-row-selection",
     )
   val rowBorderColor by
     animateColorAsState(
-      targetValue = if (highlighted) appDividerColor().copy(alpha = 0.9f) else Color.Transparent,
+      targetValue =
+        when {
+          selected -> MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+          showActive -> appDividerColor().copy(alpha = 0.9f)
+          else -> Color.Transparent
+        },
       animationSpec = appTween(AppMotion.Medium),
       label = "note-row-border-selection",
     )
@@ -591,8 +583,7 @@ private fun NoteRow(controller: NotesController, note: LocalNote) {
             },
             onLongClick = {
               controller.toggleSelection(note, true)
-              menuMode = "bulk"
-              menuOpen = true
+              controller.bulkMenuOpen = true
             },
           ),
       color = rowBackground,
@@ -629,10 +620,11 @@ private fun NoteRow(controller: NotesController, note: LocalNote) {
             }
             if (controller.compactView) {
               Text(
-                relativeAge(note.updatedAt),
+                relativeAge(noteSortDate(note, controller.noteSort)),
                 modifier = Modifier.padding(start = if (note.isFavorite) 8.dp else 0.dp),
                 fontSize = NoteListMetaTextSize,
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.52f),
+                // Same as the full-row dates: lighter falls below 4.5:1 at this size.
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.64f),
               )
             }
           }
@@ -657,26 +649,13 @@ private fun NoteRow(controller: NotesController, note: LocalNote) {
             }
             Text(
               "Updated ${formatListDate(note.updatedAt)}   Created ${formatListDate(note.createdAt)}",
-              color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f),
+              // Lighter values fell below 4.5:1 contrast at this small size.
+              color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.64f),
               fontSize = NoteListMetaTextSize,
               maxLines = 1,
             )
           }
         }
-      }
-    }
-    if (menuMode == "bulk") {
-      AppDropdownMenu(
-        expanded = menuOpen,
-        onDismissRequest = { menuOpen = false },
-        modifier = Modifier.width(bulkMenuWidth),
-        offset = DpOffset(x = bulkMenuOffset, y = 0.dp),
-      ) {
-        BulkActionsMenuContent(controller) { menuOpen = false }
-      }
-    } else {
-      AppDropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-        NoteActionsMenuContent(controller, note) { menuOpen = false }
       }
     }
   }
@@ -731,70 +710,6 @@ private fun NotebookBadge(label: String, modifier: Modifier = Modifier) {
         overflow = TextOverflow.Ellipsis,
       )
     }
-  }
-}
-
-@Composable
-private fun NoteActionsMenuContent(
-  controller: NotesController,
-  note: LocalNote,
-  onDismiss: () -> Unit,
-) {
-  AppDropdownMenuItem(
-    label = "Select",
-    leadingIcon = { Icon(Icons.Outlined.Check, null, modifier = Modifier.size(18.dp)) },
-    onClick = {
-      onDismiss()
-      controller.toggleSelection(note, true)
-    },
-  )
-  HorizontalDivider()
-  if (note.trashedAt != null) {
-    AppDropdownMenuItem(
-      label = "Restore",
-      leadingIcon = {
-        Icon(Icons.Outlined.RestoreFromTrash, null, modifier = Modifier.size(18.dp))
-      },
-      onClick = {
-        onDismiss()
-        controller.restoreNote(note)
-      },
-    )
-    AppDropdownMenuItem(
-      label = "Delete permanently",
-      leadingIcon = { Icon(Icons.Outlined.Delete, null, modifier = Modifier.size(18.dp)) },
-      onClick = {
-        onDismiss()
-        controller.deleteNotePermanently(note)
-      },
-    )
-  } else {
-    AppDropdownMenuItem(
-      label = if (note.isFavorite) "Remove from Favorites" else "Add to Favorites",
-      leadingIcon = {
-        Icon(
-          if (note.isFavorite) Icons.Outlined.Star else Icons.Outlined.StarBorder,
-          null,
-          modifier = Modifier.size(18.dp),
-        )
-      },
-      onClick = {
-        onDismiss()
-        controller.toggleFavorite(note)
-      },
-    )
-    HorizontalDivider()
-    DropdownSectionLabel("Notebooks")
-    NotebookAssignmentMenuItems(controller, note = note, selectedMode = false) { onDismiss() }
-    HorizontalDivider()
-    AppDropdownMenuItem(
-      label = "Move to Trash",
-      leadingIcon = { Icon(Icons.Outlined.Delete, null, modifier = Modifier.size(18.dp)) },
-      onClick = {
-        onDismiss()
-        controller.trashNote(note)
-      },
-    )
   }
 }
 

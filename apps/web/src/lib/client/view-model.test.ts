@@ -103,6 +103,106 @@ describe('client note view model', () => {
     expect(relativeAge('2026-03-30T08:00:00.000Z', now)).toBe('1mo ago');
   });
 
+  it('counts calendar days across a daylight-saving change', () => {
+    // Local times: in zones with DST (e.g. Europe/Vienna) the midnights of
+    // March 29 and 30, 2026 are only 23 hours apart.
+    const now = new Date(2026, 2, 30, 12);
+    const yesterday = new Date(2026, 2, 29, 12).toISOString();
+    expect(dateRangeLabel(yesterday, now)).toBe('Yesterday');
+    expect(relativeAge(yesterday, now)).toBe('1d ago');
+    expect(
+      dateRangeLabel(
+        new Date(2026, 9, 25, 12).toISOString(),
+        new Date(2026, 9, 26, 12)
+      )
+    ).toBe('Yesterday');
+  });
+
+  it('sorts and groups by creation date when sorting by creation', () => {
+    const now = new Date('2026-04-30T12:00:00.000Z');
+    const notes = [
+      note({
+        id: 'old-edited',
+        createdAt: '2026-03-01T08:00:00.000Z',
+        updatedAt: '2026-04-30T09:00:00.000Z'
+      }),
+      note({
+        id: 'new',
+        createdAt: '2026-04-30T08:00:00.000Z',
+        updatedAt: '2026-04-30T08:00:00.000Z'
+      }),
+      note({
+        id: 'middle',
+        createdAt: '2026-04-29T08:00:00.000Z',
+        updatedAt: '2026-04-29T08:00:00.000Z'
+      })
+    ];
+
+    expect(sortNotes(notes, 'date-desc').map((item) => item.id)).toEqual([
+      'old-edited',
+      'new',
+      'middle'
+    ]);
+    const created = sortNotes(notes, 'created-desc');
+    expect(created.map((item) => item.id)).toEqual([
+      'new',
+      'middle',
+      'old-edited'
+    ]);
+    expect(
+      groupNotesByDateRange(created, 'created-desc', now).map((group) => [
+        group.label,
+        group.notes.map((item) => item.id)
+      ])
+    ).toEqual([
+      ['Today', ['new']],
+      ['Yesterday', ['middle']],
+      [
+        new Date('2026-03-01T08:00:00.000Z').toLocaleString(undefined, {
+          month: 'long'
+        }),
+        ['old-edited']
+      ]
+    ]);
+    expect(
+      groupNotes(created, 'created-desc', 'month', now).map(
+        (group) => group.notes.length
+      )
+    ).toEqual([2, 1]);
+  });
+
+  it('orders by instant even when timestamp precision differs', () => {
+    const notes = [
+      note({
+        id: 'whole-second',
+        createdAt: '2026-04-30T12:00:00Z',
+        updatedAt: '2026-04-30T12:00:00Z'
+      }),
+      note({
+        id: 'later-fraction',
+        createdAt: '2026-04-30T12:00:00.100Z',
+        updatedAt: '2026-04-30T12:00:00.100Z'
+      })
+    ];
+
+    expect(sortNotes(notes, 'created-desc').map((item) => item.id)).toEqual([
+      'later-fraction',
+      'whole-second'
+    ]);
+    expect(sortNotes(notes, 'date-desc').map((item) => item.id)).toEqual([
+      'later-fraction',
+      'whole-second'
+    ]);
+
+    const withinOneMillisecond = [
+      note({ id: 'earlier', createdAt: '2026-04-30T12:00:00.100200Z' }),
+      note({ id: 'later', createdAt: '2026-04-30T12:00:00.100300Z' })
+    ];
+    expect(
+      sortNotes(withinOneMillisecond, 'created-desc').map((item) => item.id)
+    ).toEqual(['later', 'earlier']);
+  });
+
   it('groups notes by explicit month, year, or no heading', () => {
     const now = new Date('2026-04-30T12:00:00.000Z');
     const notes = [
@@ -134,6 +234,20 @@ describe('client note view model', () => {
     expect(groupNotes(notes, 'az', 'none', now)).toEqual([
       { label: '', notes }
     ]);
+  });
+
+  it('treats links to deleted notebooks as unfiled when given the live notebooks', () => {
+    const orphan = note({
+      id: 'orphan',
+      notebookIds: ['gone'],
+      notebookId: 'gone'
+    });
+    const live = new Set(['work']);
+    expect(
+      filterNotesForView([orphan], [], 'unfiled', live).map((item) => item.id)
+    ).toEqual(['orphan']);
+    expect(countNotesByNotebook([orphan], live).get('')).toBe(1);
+    expect(filterNotesForView([orphan], [], 'unfiled')).toEqual([]);
   });
 
   it('normalizes notebook ids and counts multi-notebook notes once per notebook', () => {

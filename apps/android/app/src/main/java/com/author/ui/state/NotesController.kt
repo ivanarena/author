@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -39,6 +40,7 @@ import com.author.core.countWords
 import com.author.core.formatDateTime
 import com.author.core.manuscriptFileName
 import com.author.core.normalizedNotebookName
+import com.author.core.noteDisplayTitle
 import com.author.core.noteNotebookIds
 import com.author.core.notesForMarkdownExport
 import com.author.core.nowIso
@@ -47,15 +49,18 @@ import com.author.core.printRenderedManuscript
 import com.author.core.readBoundedUtf8
 import com.author.core.writeManuscriptDocx
 import com.author.ui.app.AppNotification
-import com.author.ui.theme.resolveThemeChoice
-import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
@@ -96,6 +101,38 @@ class NotesController(private val repository: NotesRepository, private val scope
   var conflicts by mutableStateOf<List<LocalConflict>>(emptyList())
   var selectedNote by mutableStateOf<LocalNote?>(null)
   var noteSelectionMode by mutableStateOf(false)
+  var bulkMenuOpen by mutableStateOf(false)
+  // Set while signing out: the editor is read-only so no edit arrives after the last save.
+  var isLocking by mutableStateOf(false)
+  // Incremented whenever the session is cleared; work started under the old session drops its
+  // results.
+  private var sessionGeneration = 0
+  var recoveryPasswordValue by mutableStateOf("")
+  var isRecoveryKitBusy by mutableStateOf(false)
+  // A file picker to open, set once a file is prepared. The current activity launches it and clears
+  // it (takeDocumentRequest): work that finishes after a rotation must not reach the launchers of
+  // the destroyed activity.
+  var documentRequest by mutableStateOf<DocumentRequest?>(null)
+    private set
+
+  fun takeDocumentRequest(): DocumentRequest? = documentRequest.also { documentRequest = null }
+
+  /** The system has no file picker for [request] (e.g. it is disabled): drop what was prepared. */
+  fun documentPickerUnavailable(request: DocumentRequest) {
+    when (request.picker) {
+      DocumentPicker.MarkdownExport -> repository.takePendingMarkdownExport()
+      DocumentPicker.ManuscriptDocx -> {
+        preparedManuscriptDocx = null
+        repository.takePendingManuscriptDocx()
+      }
+      // Kept: saving can be tried again from the recovery prompt.
+      DocumentPicker.RecoveryKit -> Unit
+    }
+    notify("error", "Could not open the file picker", "No app on this device can save the file.")
+  }
+
+  // Shown by ConfirmDialog; destructive actions that cannot be undone ask first.
+  var confirmRequest by mutableStateOf<ConfirmRequest?>(null)
   var selectedNoteIds by mutableStateOf<Set<String>>(emptySet())
   var titleValue by mutableStateOf("")
   var bodyValue by mutableStateOf("")
@@ -104,6 +141,10 @@ class NotesController(private val repository: NotesRepository, private val scope
   var notesSearchOpen by mutableStateOf(false)
   var noteSort by mutableStateOf(repository.getSort())
   var noteGroup by mutableStateOf(repository.getGroup())
+  // Outlives the notes page so the list keeps its scroll position while a note is open.
+  val noteListState = LazyListState()
+  // What the list showed when its scroll position was last valid; see NoteListPanel.
+  var noteListContext: String? = null
   var noteFilterNotebookIds by mutableStateOf<Set<String>>(emptySet())
   var noteFilterDateRanges by mutableStateOf<Set<String>>(emptySet())
   var compactView by mutableStateOf(repository.getCompactView())
@@ -204,8 +245,33 @@ class NotesController(private val repository: NotesRepository, private val scope
   var importBanner by mutableStateOf("")
 
   private var saveJob: Job? = null
-  /** A debounced save whose delay has passed and is writing the note. */
-  private var saveWriting: Job? = null
+  // Editor writes run here, off the UI thread and one at a time: close() (on the UI thread) can
+  // wait for them without deadlocking, and a slow first write of a draft cannot race a second one
+  // into creating a duplicate note.
+  // limitedParallelism(1): writes start in the order they were captured, so each takes the (fair,
+  // FIFO) write mutex in capture order and an older snapshot can never land after a newer one.
+  private val writerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+  private val writeMutex = Mutex()
+  // Editor session → id of the note the writer created for that session's draft; guarded by
+  // writeMutex. Kept per session: a later write of an older draft must not create it twice.
+  private val writtenDrafts = mutableMapOf<Int, String>()
+  // Notes deleted elsewhere while open here → the note their text was kept in; guarded by
+  // writeMutex.
+  private val replacedNoteIds = mutableMapOf<String, String>()
+  // Bumped whenever the editor switches to another note or a new draft (UI thread only).
+  private var editorSession = 0
+  // Bumped by every editor input and every stored editor write: text a refresh read before either
+  // is older than the editor's and must not replace it.
+  private val editorChanges = java.util.concurrent.atomic.AtomicInteger()
+  // (editor session, notebook) of the draft in that session; see draftNotebookId.
+  private var draftNotebook: Pair<Int, String?>? = null
+  // Per note (or draft), the newest write that failed; removed when a later write of the same note
+  // succeeds. Sign-out and close() retry them.
+  private val failedWrites = java.util.concurrent.ConcurrentHashMap<String, EditorWrite>()
+  // Every write not yet finished. A write keeps running on writerScope even if whoever started it
+  // is cancelled (the ViewModel scope ends before close()).
+  private val writesInFlight =
+    java.util.concurrent.ConcurrentHashMap.newKeySet<kotlinx.coroutines.Deferred<LocalNote?>>()
   private var autoSyncJob: Job? = null
   private var retrySyncJob: Job? = null
   private var autoSyncWaitStartedAt: Long? = null
@@ -213,14 +279,11 @@ class NotesController(private val repository: NotesRepository, private val scope
   private var completedSyncs = 0
   private var unsyncableCount = 0
   private var lastSyncRejection = ""
-  private var lastSnapshot = "" to ""
   private var lastUndoSnapshotAt = 0L
   private var lastUndoSnapshotField = ""
   private var adjacentNoteNavigationInProgress = false
   private var gestureNoteOrderIds = emptyList<String>()
   private var gestureNoteOrderContext = ""
-  private var markdownExportPrepared = false
-  private var preparedMarkdownExportNotebookIds: Set<String>? = null
   private var newNotebookTargetNoteIds: Set<String> = emptySet()
   private var preparedSignupRecoveryKit: ByteArray? = null
   private var notificationActions = emptyMap<String, () -> Unit>()
@@ -229,8 +292,36 @@ class NotesController(private val repository: NotesRepository, private val scope
   override fun close() {
     if (closed) return
     closed = true
+    val unsaved =
+      if (saveJob != null && selectedNote?.trashedAt == null) currentEditorWrite() else null
+    saveJob?.cancel()
+    saveJob = null
     try {
-      runBlocking { flushPendingSave() }
+      // Runs on the UI thread. Everything awaited here runs on writerScope (IO), never on this
+      // thread, so the wait cannot deadlock.
+      val drained = runBlocking {
+        withTimeoutOrNull(CLOSE_SAVE_TIMEOUT_MS) {
+          // Writes already running finish first, so failedWrites holds their outcome.
+          writesInFlight.toList().forEach { it.join() }
+          // Writes that failed get one more try (their notes may no longer be open), before the
+          // newest text, and not for the note that text belongs to.
+          failedWrites.values
+            .filter { it.key != unsaved?.key }
+            .sortedBy { it.session }
+            .forEach { startEditorWrite(it, retry = true) }
+          if (unsaved != null) startEditorWrite(unsaved)
+          // Failures are logged by startEditorWrite.
+          writesInFlight.toList().forEach { it.join() }
+        }
+      }
+      if (drained == null) {
+        repository.recordDebugLog(
+          "error",
+          "App",
+          "Closing before the last note save finished",
+          "A save was still running after ${CLOSE_SAVE_TIMEOUT_MS / 1000}s",
+        )
+      }
     } catch (error: Throwable) {
       runCatching {
         repository.recordDebugLog(
@@ -245,7 +336,10 @@ class NotesController(private val repository: NotesRepository, private val scope
       autoSyncJob = null
       retrySyncJob?.cancel()
       retrySyncJob = null
-      repository.close()
+      writerScope.cancel()
+      // Closing waits for the database lock, which a write that outlived the timeout may still
+      // hold: never block the UI thread on it.
+      Thread({ runCatching { repository.close() } }, "author-repository-close").start()
     }
   }
 
@@ -268,6 +362,7 @@ class NotesController(private val repository: NotesRepository, private val scope
     accountPanel = null
     accountError = ""
     accountMessage = ""
+    recoveryPasswordValue = ""
     accountProfileEditing = false
     accountPasswordEditing = false
     accountDeleteEditing = false
@@ -500,9 +595,14 @@ class NotesController(private val repository: NotesRepository, private val scope
   }
 
   suspend fun refresh(preview: Boolean = false) {
+    val generation = sessionGeneration
+    val session = editorSession
+    val changes = editorChanges.get()
     val selectedId = selectedNote?.id
     val workspace = if (preview) repository.loadWorkspacePreview() else repository.loadWorkspace()
     val currentDevice = if (preview) null else repository.getOrCreateDevice()
+    // Signed out (and locked) while reading: these notes belong to the old session.
+    if (generation != sessionGeneration) return
     notes = workspace.notes
     notebooks = workspace.notebooks
     trash = workspace.trash
@@ -544,10 +644,17 @@ class NotesController(private val repository: NotesRepository, private val scope
     noteFilterNotebookIds = noteFilterNotebookIds.filter { it in validNotebookFilterIds }.toSet()
     noteFilterDateRanges = noteFilterDateRanges.filter { it in NOTE_DATE_FILTERS }.toSet()
     selectedNoteIds = selectedNoteIds.filter { id -> (notes + trash).any { it.id == id } }.toSet()
-    if (!preview && selectedId != null) {
+    // Only if the editor still shows the note it showed when the refresh started, and has no newer
+    // text of its own (pending, being written, or failed).
+    if (!preview && selectedId != null && editorSession == session) {
       val refreshed = (notes + trash).firstOrNull { it.id == selectedId }
       selectedNote = refreshed
-      if (saveJob == null && refreshed != null) {
+      val localTextPending =
+        editorChanges.get() != changes ||
+          saveJob != null ||
+          writesInFlight.isNotEmpty() ||
+          failedWrites.containsKey(selectedId)
+      if (!localTextPending && refreshed != null) {
         titleValue = refreshed.title
         bodyValue = refreshed.body
       }
@@ -730,12 +837,14 @@ class NotesController(private val repository: NotesRepository, private val scope
           filterId,
           searchValue,
           noteSort,
+          noteGroup,
           noteFilterNotebookIds.sorted().joinToString(","),
           noteFilterDateRanges.sorted().joinToString(","),
         )
         .joinToString("\u0000")
     if (context != gestureNoteOrderContext || selectedId !in gestureNoteOrderIds) {
-      gestureNoteOrderIds = visibleNotes.map { it.id }
+      // The order on screen: grouping can rearrange the sorted notes.
+      gestureNoteOrderIds = visibleGroups.flatMap { (_, group) -> group.map { it.id } }
       gestureNoteOrderContext = context
     }
   }
@@ -766,11 +875,14 @@ class NotesController(private val repository: NotesRepository, private val scope
   private suspend fun openNote(note: LocalNote) {
     flushPendingSave()
     val fullNote = repository.loadNote(note.id)
+    // Typing can continue while the note loads: save that to the old note before replacing it.
+    commitPendingSave()
     if (fullNote == null) {
       refresh()
       openDraftNote()
       return
     }
+    editorSession += 1
     selectedNote = fullNote
     titleValue = fullNote.title
     bodyValue = fullNote.body
@@ -781,13 +893,30 @@ class NotesController(private val repository: NotesRepository, private val scope
     navigateTo("editor")
     scope.launch {
       flushPendingSave()
-      filterId = "all"
+      // A new note started inside a notebook belongs to it (draftNotebookId); only Trash, where
+      // notes cannot be created, switches back to all notes.
+      if (filterId == "trash") filterId = "all"
+      commitPendingSave()
       openDraftNote()
+    }
+  }
+
+  /**
+   * Opens [note] (or a draft) in place of a note that was removed. Only stays in the editor if the
+   * user was there: list and bulk actions must not jump away from the notes page.
+   */
+  private suspend fun replaceOpenNote(note: LocalNote?) {
+    when {
+      note == null -> openDraftNote()
+      currentPage == "editor" -> selectNote(note)
+      else -> openNote(note)
     }
   }
 
   fun openDraftNote() {
     saveJob?.cancel()
+    saveJob = null
+    editorSession += 1
     selectedNote = null
     titleValue = ""
     bodyValue = ""
@@ -797,6 +926,9 @@ class NotesController(private val repository: NotesRepository, private val scope
   private fun clearSensitiveWorkspace() {
     saveJob?.cancel()
     saveJob = null
+    failedWrites.clear()
+    // Results of writes still finishing belong to the cleared editor (see saveEditorNow).
+    editorSession += 1
     notes = emptyList()
     notebooks = emptyList()
     trash = emptyList()
@@ -814,6 +946,7 @@ class NotesController(private val repository: NotesRepository, private val scope
   }
 
   fun updateEditor(field: String, value: String) {
+    if (isLocking) return
     val normalizedField = if (field == "title") "title" else "body"
     if (normalizedField == "title" && titleValue == value) return
     if (normalizedField == "body" && bodyValue == value) return
@@ -835,29 +968,29 @@ class NotesController(private val repository: NotesRepository, private val scope
     } else if (redoStack.isNotEmpty()) {
       redoStack = emptyList()
     }
-    lastSnapshot = titleValue to bodyValue
     scheduleSave()
   }
 
   fun undoEditor() {
+    // Signing out: the last save is already taken; no change may follow it.
+    if (isLocking) return
     val snapshot = undoStack.lastOrNull() ?: return
     redoStack = (redoStack + (titleValue to bodyValue)).takeLast(120)
     undoStack = undoStack.dropLast(1)
     titleValue = snapshot.first
     bodyValue = snapshot.second
-    lastSnapshot = snapshot
     lastUndoSnapshotAt = SystemClock.uptimeMillis()
     lastUndoSnapshotField = ""
     scheduleSave()
   }
 
   fun redoEditor() {
+    if (isLocking) return
     val snapshot = redoStack.lastOrNull() ?: return
     undoStack = (undoStack + (titleValue to bodyValue)).takeLast(120)
     redoStack = redoStack.dropLast(1)
     titleValue = snapshot.first
     bodyValue = snapshot.second
-    lastSnapshot = snapshot
     lastUndoSnapshotAt = SystemClock.uptimeMillis()
     lastUndoSnapshotField = ""
     scheduleSave()
@@ -910,12 +1043,6 @@ class NotesController(private val repository: NotesRepository, private val scope
     repository.setCompactView(compactView)
   }
 
-  fun toggleTheme(systemDark: Boolean = false) {
-    val resolvedTheme = resolveThemeChoice(theme, systemDark)
-    theme = if (resolvedTheme.startsWith("dark")) "light" else "dark"
-    repository.setTheme(theme)
-  }
-
   fun checkForUpdates() {
     repository.enqueueUpdateCheck()
     notify(
@@ -959,6 +1086,7 @@ class NotesController(private val repository: NotesRepository, private val scope
 
   fun clearSelection() {
     noteSelectionMode = false
+    bulkMenuOpen = false
     selectedNoteIds = emptySet()
   }
 
@@ -993,6 +1121,8 @@ class NotesController(private val repository: NotesRepository, private val scope
       newNotebookTargetNoteIds.ifEmpty {
         selectedNote?.takeIf { it.trashedAt == null }?.let { setOf(it.id) } ?: emptySet()
       }
+    // The open draft, if any: it may get its first save while the notebook is being created.
+    val draftSession = editorSession.takeIf { !creatingForAssignment && selectedNote == null }
     scope.launch {
       val notebook = repository.createNotebook(trimmed)
       if (notebook == null) {
@@ -1000,15 +1130,43 @@ class NotesController(private val repository: NotesRepository, private val scope
         notify("error", "Notebook already exists", "Use a different notebook name.")
         return@launch
       }
-      if (!creatingForAssignment) filterId = notebook.id
-      targetNoteIds.forEach { noteId ->
-        val updated = repository.assignNoteToNotebook(noteId, notebook.id, true)
-        if (selectedNote?.id == noteId) selectedNote = updated
+      if (!creatingForAssignment) {
+        filterId = notebook.id
       }
+      // Like the open note, the draft that was open goes into the new notebook, even if the editor
+      // moved on meanwhile: still unsaved and open, its next save files it there; saved already
+      // (with the old notebook), it is assigned below.
+      // The notebook exists now: the form closes even if filing fails (asking again would only say
+      // it already exists).
       notebookNameValue = ""
       notebookError = ""
       newNotebookOpen = false
       newNotebookTargetNoteIds = emptySet()
+      val failure = catchFailure {
+        var draftNoteId: String? = null
+        if (draftSession != null) {
+          if (draftSession == editorSession) draftNotebook = draftSession to notebook.id
+          flushPendingSave()
+          draftNoteId = writeMutex.withLock { writtenDrafts[draftSession] }
+        }
+        (targetNoteIds + listOfNotNull(draftNoteId)).forEach { noteId ->
+          val updated = repository.assignNoteToNotebook(noteId, notebook.id, true)
+          // Gone or deleted meanwhile: nothing was filed.
+          if (
+            updated == null || updated.deletedAt != null || notebook.id !in noteNotebookIds(updated)
+          ) {
+            error("The note no longer exists.")
+          }
+          if (selectedNote?.id == noteId) selectedNote = updated
+        }
+      }
+      failure?.let {
+        notify(
+          "error",
+          "Notebook created, but the note was not added to it",
+          it.message ?: "Try again.",
+        )
+      }
       refresh()
       scheduleSyncAfterLocalChange()
     }
@@ -1100,13 +1258,13 @@ class NotesController(private val repository: NotesRepository, private val scope
 
   fun trashNote(note: LocalNote) {
     scope.launch {
-      val shouldReopenRestoredNote = currentPage == "editor" && selectedNote?.id == note.id
+      val reopenNoteId = note.id.takeIf { currentPage == "editor" && selectedNote?.id == it }
       flushPendingSave()
-      repository.moveNoteToTrash(note.id)
+      val trashedAt = repository.moveNoteToTrash(note.id)
       refresh()
-      if (selectedNote?.id == note.id)
-        notes.firstOrNull { it.id != note.id }?.let(::selectNote) ?: openDraftNote()
-      notifyNotesMovedToTrash(listOf(note.id), shouldReopenRestoredNote)
+      if (selectedNote?.id == note.id) replaceOpenNote(notes.firstOrNull { it.id != note.id })
+      // Null: already trashed elsewhere, nothing for this Undo to reverse.
+      if (trashedAt != null) notifyNotesMovedToTrash(mapOf(note.id to trashedAt), reopenNoteId)
       scheduleSyncAfterLocalChange()
     }
   }
@@ -1121,16 +1279,53 @@ class NotesController(private val repository: NotesRepository, private val scope
     }
   }
 
-  fun deleteNotePermanently(note: LocalNote) {
+  // Both capture the trash revision the user sees: only that is deleted on confirm, so a note
+  // restored (or trashed again) while the dialog is open is kept.
+  fun requestDeleteNotePermanently(note: LocalNote) {
+    val trashedAt = note.trashedAt ?: return
+    confirmRequest =
+      ConfirmRequest(
+        title = "Delete note permanently?",
+        message = "“${noteDisplayTitle(note)}” will be deleted. This cannot be undone.",
+        confirmLabel = "Delete",
+      ) {
+        deleteNotePermanently(note, trashedAt)
+      }
+  }
+
+  fun requestDeleteSelectedPermanently() {
+    val shown = selectedNotes.mapNotNull { note -> note.trashedAt?.let { note.id to it } }.toMap()
+    if (shown.isEmpty()) return
+    val count = shown.size
+    confirmRequest =
+      ConfirmRequest(
+        title = if (count == 1) "Delete note permanently?" else "Delete $count notes permanently?",
+        message = "This cannot be undone.",
+        confirmLabel = "Delete",
+      ) {
+        deleteSelectedPermanently(shown)
+      }
+  }
+
+  fun answerConfirm(confirmed: Boolean) {
+    val request = confirmRequest ?: return
+    confirmRequest = null
+    if (confirmed) request.onConfirm()
+  }
+
+  fun deleteNotePermanently(note: LocalNote, expectedTrashedAt: String) {
     scope.launch {
       flushPendingSave()
       val deletingOpenNote = selectedNote?.id == note.id
-      repository.deleteNotePermanently(note.id)
+      // Restored or trashed again while the dialog was open: nothing changes.
+      if (!repository.deleteNotePermanently(note.id, expectedTrashedAt)) {
+        refresh()
+        return@launch
+      }
       selectedNoteIds = selectedNoteIds - note.id
       refresh()
       if (deletingOpenNote)
-        (if (filterId == "trash") trash.firstOrNull() else notes.firstOrNull())?.let(::selectNote)
-          ?: openDraftNote()
+        replaceOpenNote(if (filterId == "trash") trash.firstOrNull() else notes.firstOrNull())
       scheduleSyncAfterLocalChange()
     }
   }
@@ -1139,17 +1334,28 @@ class NotesController(private val repository: NotesRepository, private val scope
     val targets = selectedNotes.filter { it.trashedAt == null }
     if (targets.isEmpty()) return
     scope.launch {
-      val shouldReopenRestoredNote =
-        currentPage == "editor" && targets.any { it.id == selectedNote?.id }
+      // Undo reopens the note that was open, not simply the first of the batch.
+      val reopenNoteId =
+        selectedNote?.id?.takeIf { id -> currentPage == "editor" && targets.any { it.id == id } }
       flushPendingSave()
       val targetIds = targets.map { it.id }.toSet()
-      targets.forEach { repository.moveNoteToTrash(it.id) }
-      selectedNoteIds = selectedNoteIds - targetIds
-      refresh()
-      if (selectedNote?.id in targetIds) {
-        notes.firstOrNull { it.id !in targetIds }?.let(::selectNote) ?: openDraftNote()
+      // Only the notes this call moved: one already trashed elsewhere is not offered for Undo.
+      val trashedAt = mutableMapOf<String, String>()
+      // A failed write is reported, and does not hide the notes already moved (or their Undo).
+      val failure = catchFailure {
+        targets.forEach { note ->
+          repository.moveNoteToTrash(note.id)?.let { trashedAt[note.id] = it }
+        }
       }
-      notifyNotesMovedToTrash(targets.map { it.id }, shouldReopenRestoredNote)
+      selectedNoteIds = selectedNoteIds - targetIds
+      if (selectedNoteIds.isEmpty()) noteSelectionMode = false
+      refresh()
+      notifyNotesMovedToTrash(trashedAt, reopenNoteId?.takeIf { it in trashedAt })
+      failure?.let { notify("error", "Could not move to Trash", it.message ?: "Try again.") }
+      // The open note is in the Trash now, not kept live by a failed write.
+      if (selectedNote?.id in targetIds && notes.none { it.id == selectedNote?.id }) {
+        replaceOpenNote(notes.firstOrNull { it.id !in targetIds })
+      }
       scheduleSyncAfterLocalChange()
     }
   }
@@ -1161,28 +1367,38 @@ class NotesController(private val repository: NotesRepository, private val scope
       val targetIds = targets.map { it.id }.toSet()
       targets.forEach { repository.restoreNote(it.id) }
       selectedNoteIds = selectedNoteIds - targetIds
+      if (selectedNoteIds.isEmpty()) noteSelectionMode = false
       filterId = "all"
       refresh()
       targets.firstOrNull()?.let { target ->
-        notes.firstOrNull { it.id == target.id }?.let(::selectNote)
+        notes.firstOrNull { it.id == target.id }?.let { replaceOpenNote(it) }
       }
       scheduleSyncAfterLocalChange()
     }
   }
 
-  fun deleteSelectedPermanently() {
-    val targets = selectedNotes.filter { it.trashedAt != null }
-    if (targets.isEmpty()) return
+  /**
+   * Deletes the notes in [confirmed] (id → the trashedAt the user confirmed), not the selection at
+   * the time of the call: it can change while the dialog is open.
+   */
+  fun deleteSelectedPermanently(confirmed: Map<String, String>) {
+    if (confirmed.isEmpty()) return
     scope.launch {
       flushPendingSave()
-      val targetIds = targets.map { it.id }.toSet()
-      val deletingOpenNote = selectedNote?.id in targetIds
-      targets.forEach { repository.deleteNotePermanently(it.id) }
-      selectedNoteIds = selectedNoteIds - targetIds
+      // Taken before refresh(), which clears selectedNote once its note is gone.
+      val openNoteId = selectedNote?.id
+      val deletedIds = mutableSetOf<String>()
+      val failure = catchFailure {
+        confirmed.forEach { (id, expected) ->
+          if (repository.deleteNotePermanently(id, expected)) deletedIds += id
+        }
+      }
+      selectedNoteIds = selectedNoteIds - deletedIds
+      if (selectedNoteIds.isEmpty()) noteSelectionMode = false
       refresh()
-      if (deletingOpenNote) {
-        (if (filterId == "trash") trash.firstOrNull() else notes.firstOrNull())?.let(::selectNote)
-          ?: openDraftNote()
+      failure?.let { notify("error", "Could not delete notes", it.message ?: "Try again.") }
+      if (openNoteId in deletedIds) {
+        replaceOpenNote(if (filterId == "trash") trash.firstOrNull() else notes.firstOrNull())
       }
       scheduleSyncAfterLocalChange()
     }
@@ -1360,12 +1576,19 @@ class NotesController(private val repository: NotesRepository, private val scope
     isSyncing = true
     updateSyncProgress(SyncProgress(SyncProgressPhase.PREPARING))
     var syncCompleted = false
+    // Signed out (and maybe into another account) while this pass ran: its progress, results and
+    // errors belong to the old session.
+    val generation = sessionGeneration
+    val stale = { generation != sessionGeneration }
     try {
-      flushPendingSave()
+      // An edit that cannot be stored fails the sync rather than report "Local changes saved".
+      flushPendingSaveOrThrow()
+      if (stale()) return
       val result =
         repository.runSync(token) { progress ->
-          withContext(Dispatchers.Main) { updateSyncProgress(progress) }
+          withContext(Dispatchers.Main) { if (!stale()) updateSyncProgress(progress) }
         }
+      if (stale()) return
       lastSyncRejection = ""
       val unsyncableMessage =
         when {
@@ -1386,6 +1609,7 @@ class NotesController(private val repository: NotesRepository, private val scope
       refresh()
       try {
         val remote = repository.loadSyncStatus(token)
+        if (stale()) return
         remoteSyncEnabled = remote.enabled
         remoteSyncState = remote.state
         remoteSyncError = remote.lastError ?: ""
@@ -1394,11 +1618,13 @@ class NotesController(private val repository: NotesRepository, private val scope
           refresh()
         }
       } catch (error: AuthException) {
+        if (stale()) return
         repository.recordSyncError(error, "Remote worker status")
         refresh()
         expireSession(error.message ?: "Sign-in expired")
         return
       } catch (error: Throwable) {
+        if (stale()) return
         repository.recordSyncError(error, "Remote worker status")
         refresh()
         remoteSyncEnabled = true
@@ -1409,10 +1635,14 @@ class NotesController(private val repository: NotesRepository, private val scope
         .onFailure { serverConfigError = it.message ?: "Could not reach sync API" }
       syncCompleted = true
       completedSyncs += 1
+    } catch (error: CancellationException) {
+      throw error
     } catch (error: AuthException) {
+      if (stale()) return
       refresh()
       expireSession(error.message ?: "Sign-in expired")
     } catch (error: Throwable) {
+      if (stale()) return
       refresh()
       syncMessage = error.message ?: "Sync failed"
       if (error is SyncHttpException && error.status == 429) {
@@ -1571,15 +1801,21 @@ class NotesController(private val repository: NotesRepository, private val scope
 
   fun refreshAccount() {
     val token = repository.getStoredSession()?.token ?: return
+    val generation = sessionGeneration
     scope.launch {
       try {
         val response = repository.loadAccount(token)
+        // Signed out (or into another account) while the request was running.
+        if (generation != sessionGeneration) return@launch
         val session = repository.getStoredSession()
         if (session != null) repository.setStoredSession(session.copy(user = response.user))
         applyAccount(response.user, response.trustedDevices)
         deviceOtpLoginAvailable =
           response.trustedDevices.any { it.current } && repository.canUseTrustedDeviceLogin()
+      } catch (error: CancellationException) {
+        throw error
       } catch (error: AuthException) {
+        if (generation != sessionGeneration) return@launch
         repository.recordSyncError(error, "Account refresh")
         expireSession(error.message ?: "Sign-in expired")
       } catch (error: Throwable) {
@@ -1666,6 +1902,36 @@ class NotesController(private val repository: NotesRepository, private val scope
     }
   }
 
+  fun createReplacementRecoveryKit() {
+    val token = repository.getStoredSession()?.token ?: return
+    val password = recoveryPasswordValue
+    if (password.isBlank()) {
+      accountError = "Enter your password to create a recovery kit"
+      return
+    }
+    if (isRecoveryKitBusy) return
+    isRecoveryKitBusy = true
+    val generation = sessionGeneration
+    scope.launch {
+      try {
+        val kit = repository.createReplacementRecoveryKit(token, password)
+        // Signed out meanwhile: the kit belongs to the old session; do not show it.
+        if (generation != sessionGeneration) return@launch
+        closeAccountPanel()
+        // The same prompt as after sign-up: shows the code and saves the kit file.
+        showSignupRecoveryPrompt(kit.recoveryCode, kit.recoveryKitJson)
+      } catch (error: CancellationException) {
+        throw error
+      } catch (error: Throwable) {
+        if (generation != sessionGeneration) return@launch
+        accountError = error.message ?: "Could not create recovery kit"
+        notify("error", "Recovery kit failed", accountError)
+      } finally {
+        isRecoveryKitBusy = false
+      }
+    }
+  }
+
   fun changePassword() {
     val token = repository.getStoredSession()?.token ?: return
     if (currentPasswordValue.isBlank()) {
@@ -1726,16 +1992,43 @@ class NotesController(private val repository: NotesRepository, private val scope
   }
 
   fun logout() {
+    if (isLocking) return
+    // A new recovery kit may already be saved on the server: signing out now would drop the only
+    // copy of its code.
+    if (isRecoveryKitBusy) {
+      notify("info", "Creating a recovery kit", "Sign out once it is ready.")
+      return
+    }
     val token = repository.getStoredSession()?.token
+    // Before anything else: no edit can arrive after the final save below is taken.
+    isLocking = true
     scope.launch {
-      if (token != null) repository.logout(token)
-      clearSensitiveWorkspace()
-      clearLocalSession(
-        "Signed out and locked",
-        openLogin = true,
-        clearEncryptionKeyMaterial = true,
-      )
-      notify("info", "Signed out and locked", "Sign in to unlock notes on this device.")
+      try {
+        // Save the last edit with the account key before it is cleared, then lock and tell the
+        // server (best effort). If it cannot be saved, stay signed in rather than lose it.
+        try {
+          flushPendingSaveOrThrow()
+        } catch (error: CancellationException) {
+          throw error
+        } catch (error: Throwable) {
+          notify(
+            "error",
+            "Sign-out cancelled",
+            "Your last edit could not be saved: ${error.message ?: "unknown error"}",
+          )
+          return@launch
+        }
+        clearSensitiveWorkspace()
+        clearLocalSession(
+          "Signed out and locked",
+          openLogin = true,
+          clearEncryptionKeyMaterial = true,
+        )
+        if (token != null) runCatching { repository.logout(token) }
+        notify("info", "Signed out and locked", "Sign in to unlock notes on this device.")
+      } finally {
+        isLocking = false
+      }
     }
   }
 
@@ -1770,17 +2063,28 @@ class NotesController(private val repository: NotesRepository, private val scope
     }
   }
 
-  fun prepareMarkdownExport(notebookIds: Set<String>?, onReady: (String) -> Unit) {
-    if (notebookIds != null && notesForMarkdownExport(notes + trash, notebookIds).isEmpty()) {
-      notify("info", "No notes to export", "Selected notebooks do not contain notes.")
-      return
-    }
+  fun prepareMarkdownExport(notebookIds: Set<String>?) {
     scope.launch {
+      // The last edit (e.g. a draft's first save) counts for the check below, and must be in the
+      // export.
+      catchFailure { flushPendingSaveOrThrow() }
+        ?.let {
+          notify("error", "Export failed", "Your last edit could not be saved: ${it.message}")
+          return@launch
+        }
+      // A retried save (e.g. a draft's first) is stored but not yet in the lists.
+      refresh()
+      if (notebookIds != null && notesForMarkdownExport(notes + trash, notebookIds).isEmpty()) {
+        notify("info", "No notes to export", "Selected notebooks do not contain notes.")
+        return@launch
+      }
       isArchiveBusy = true
       try {
-        markdownExportPrepared = true
-        preparedMarkdownExportNotebookIds = notebookIds?.toSet()
-        onReady(repository.markdownExportFileName())
+        // Stored, not kept in memory: the export finishes even if the app restarts while the
+        // picker is open.
+        repository.setPendingMarkdownExport(notebookIds?.toSet())
+        documentRequest =
+          DocumentRequest(DocumentPicker.MarkdownExport, repository.markdownExportFileName())
       } catch (error: Throwable) {
         notify("error", "Export failed", error.message ?: "Could not export notes")
       } finally {
@@ -1810,22 +2114,32 @@ class NotesController(private val repository: NotesRepository, private val scope
     preparedSignupRecoveryKit = null
   }
 
-  fun prepareSignupRecoveryKitSave(onReady: (String) -> Unit) {
+  fun prepareSignupRecoveryKitSave() {
     val kit = signupRecoveryKitText
     if (kit.isBlank()) return
     preparedSignupRecoveryKit = kit.toByteArray(Charsets.UTF_8)
     signupRecoveryMessage = "Recovery kit ready"
-    onReady(recoveryKitFileName())
+    documentRequest = DocumentRequest(DocumentPicker.RecoveryKit, recoveryKitFileName())
   }
 
   // Files are opened with "wt": plain "w" does not truncate on many document providers, so
   // saving over a larger existing file would leave its old tail behind (corrupt ZIP/JSON).
   fun completeSignupRecoveryKitSave(uri: Uri?, resolver: ContentResolver) {
-    val bytes = preparedSignupRecoveryKit ?: return
+    val bytes = preparedSignupRecoveryKit
     preparedSignupRecoveryKit = null
     if (uri == null) return
+    if (bytes == null) {
+      // The app was restarted while the file picker was open; the kit is no longer in memory.
+      discardInterruptedDocument(uri, resolver, "Recovery kit not saved")
+      return
+    }
     scope.launch {
-      runCatching { resolver.openOutputStream(uri, "wt")?.use { it.write(bytes) } }
+      runCatching {
+          withContext(Dispatchers.IO) {
+            resolver.openOutputStream(uri, "wt")?.use { it.write(bytes) }
+              ?: error("Could not open the selected file")
+          }
+        }
         .onSuccess {
           signupRecoveryMessage = "Recovery kit saved"
           notify("success", "Recovery kit saved")
@@ -1838,14 +2152,17 @@ class NotesController(private val repository: NotesRepository, private val scope
   }
 
   fun completeMarkdownExport(uri: Uri?, resolver: ContentResolver) {
-    if (!markdownExportPrepared) return
-    markdownExportPrepared = false
-    val notebookIds = preparedMarkdownExportNotebookIds
-    preparedMarkdownExportNotebookIds = null
+    val (pending, notebookIds) = repository.takePendingMarkdownExport()
+    if (!pending) {
+      if (uri != null) discardInterruptedDocument(uri, resolver, "Export not saved")
+      return
+    }
     if (uri == null) return
     scope.launch {
       isArchiveBusy = true
       runCatching {
+          // An edit saved while the picker was open (e.g. on leaving the app) must be in the ZIP.
+          flushPendingSaveOrThrow()
           resolver.openOutputStream(uri, "wt")?.use {
             repository.exportMarkdownZipTo(it, notebookIds)
           } ?: error("Could not open export destination")
@@ -1862,30 +2179,40 @@ class NotesController(private val repository: NotesRepository, private val scope
       isArchiveBusy = true
       try {
         var totalBytes = 0L
+        val unreadable = mutableListOf<String>()
+        // Provider queries and reads can be slow (cloud documents): keep them off the UI thread.
         val files =
-          uris.mapNotNull { uri ->
-            val name = displayName(uri, resolver)
-            val declaredSize = contentSize(uri, resolver)
-            if (declaredSize != null && declaredSize > MAX_MARKDOWN_IMPORT_FILE_BYTES) {
-              error("$name is too large to import")
+          withContext(Dispatchers.IO) {
+            uris.mapNotNull { uri ->
+              val name = displayName(uri, resolver)
+              val declaredSize = contentSize(uri, resolver)
+              if (declaredSize != null && declaredSize > MAX_MARKDOWN_IMPORT_FILE_BYTES) {
+                error("$name is too large to import")
+              }
+              if (
+                declaredSize != null && totalBytes + declaredSize > MAX_MARKDOWN_IMPORT_TOTAL_BYTES
+              ) {
+                error("Markdown import is too large")
+              }
+              val remainingBytes = MAX_MARKDOWN_IMPORT_TOTAL_BYTES - totalBytes
+              if (remainingBytes <= 0) error("Markdown import is too large")
+              val bounded =
+                resolver.openInputStream(uri)?.use {
+                  readBoundedUtf8(it, minOf(MAX_MARKDOWN_IMPORT_FILE_BYTES, remainingBytes))
+                }
+              if (bounded == null) {
+                unreadable += name
+                return@mapNotNull null
+              }
+              totalBytes += bounded.byteCount
+              MarkdownInputFile(name, importPath(uri, name), bounded.text)
             }
-            if (
-              declaredSize != null && totalBytes + declaredSize > MAX_MARKDOWN_IMPORT_TOTAL_BYTES
-            ) {
-              error("Markdown import is too large")
-            }
-            val remainingBytes = MAX_MARKDOWN_IMPORT_TOTAL_BYTES - totalBytes
-            if (remainingBytes <= 0) error("Markdown import is too large")
-            val bounded =
-              resolver.openInputStream(uri)?.use {
-                readBoundedUtf8(it, minOf(MAX_MARKDOWN_IMPORT_FILE_BYTES, remainingBytes))
-              } ?: return@mapNotNull null
-            totalBytes += bounded.byteCount
-            MarkdownInputFile(name, importPath(uri, name), bounded.text)
           }
         val result = repository.importMarkdownFiles(files)
-        importBanner = result.summary()
-        notify("success", "Import succeeded", result.summary())
+        val unreadableText =
+          if (unreadable.isEmpty()) "" else ". Could not open ${unreadable.joinToString(", ")}"
+        importBanner = result.summary() + unreadableText
+        notify(if (unreadable.isEmpty()) "success" else "info", "Import succeeded", importBanner)
         refresh()
         result.noteIds.firstOrNull()?.let { id ->
           notes.firstOrNull { it.id == id }?.let(::selectNote)
@@ -1902,20 +2229,43 @@ class NotesController(private val repository: NotesRepository, private val scope
 
   private fun scheduleSave() {
     if (selectedNote?.trashedAt != null) return
+    editorChanges.incrementAndGet()
+    draftNotebookId()
     saveJob?.cancel()
     selectedNote?.let { selectedNote = it.copy(title = titleValue.trim(), syncStatus = "pending") }
     saveJob =
       scope.launch {
         delay(120)
         saveJob = null
-        val self = coroutineContext[Job]
-        saveWriting = self
-        try {
-          saveEditorNow()
-        } finally {
-          if (saveWriting === self) saveWriting = null
-        }
+        saveEditorNow()
       }
+  }
+
+  // Takes a still-pending (debounced) save now, before the editor switches to another note, and
+  // queues it without waiting.
+  private fun commitPendingSave() {
+    if (saveJob == null) return
+    saveJob?.cancel()
+    saveJob = null
+    if (selectedNote?.trashedAt != null) return
+    val pending = startEditorWrite(currentEditorWrite())
+    val generation = sessionGeneration
+    scope.launch {
+      try {
+        // Signed out meanwhile: the decrypted note must not reappear in the cleared workspace.
+        pending
+          .await()
+          ?.takeIf { generation == sessionGeneration }
+          ?.let {
+            mergeSavedNote(it)
+            scheduleSyncAfterLocalChange()
+          }
+      } catch (error: CancellationException) {
+        throw error
+      } catch (error: Throwable) {
+        notifySaveFailed(error)
+      }
+    }
   }
 
   private suspend fun flushPendingSave() {
@@ -1924,23 +2274,122 @@ class NotesController(private val repository: NotesRepository, private val scope
       saveJob = null
       saveEditorNow()
     }
-    // A save that already started must land before callers read the note back from the database
-    // (exports, sync).
-    saveWriting?.takeIf { it !== coroutineContext[Job] }?.join()
+    // Every write already started (debounced or committed on a note switch) must land before
+    // callers
+    // read notes back from the database (exports, sync). They run on writerScope, never on the
+    // caller, so this cannot wait on itself.
+    writesInFlight.toList().forEach { it.join() }
+  }
+
+  // Like flushPendingSave, but the latest text of every note must be stored: retries writes that
+  // failed and throws if one fails again.
+  private suspend fun flushPendingSaveOrThrow() {
+    flushPendingSave()
+    failedWrites.values
+      .sortedBy { it.session }
+      .forEach { startEditorWrite(it, retry = true).await() }
+  }
+
+  private data class EditorWrite(
+    val session: Int,
+    val noteId: String?,
+    val title: String,
+    val body: String,
+    val notebookId: String?,
+  ) {
+    // The note this write belongs to; a draft has none until its first write creates it.
+    val key: String
+      get() = noteId ?: "draft:$session"
+  }
+
+  private fun currentEditorWrite() =
+    EditorWrite(editorSession, selectedNote?.id, titleValue, bodyValue, draftNotebookId())
+
+  // retry: a write from failedWrites, which runs only if it is still the newest failed write of its
+  // note when its turn comes (a newer write of that note may have been queued before it).
+  private fun startEditorWrite(write: EditorWrite, retry: Boolean = false) =
+    writerScope
+      .async { persistEditorWrite(write, retry) }
+      .also { job ->
+        writesInFlight += job
+        job.invokeOnCompletion { cause ->
+          writesInFlight -= job
+          if (cause != null && cause !is CancellationException) {
+            runCatching {
+              repository.recordDebugLog(
+                "error",
+                "App",
+                "Note save failed",
+                cause.stackTraceToString(),
+              )
+            }
+          }
+        }
+      }
+
+  // Checks, writes and records the outcome under writeMutex, which writes take in capture order:
+  // an older write's outcome can never land after a newer one's.
+  private suspend fun persistEditorWrite(write: EditorWrite, retry: Boolean): LocalNote? =
+    writeMutex.withLock {
+      if (retry && failedWrites[write.key] !== write) return@withLock null
+      try {
+        writeEditorText(write).also {
+          editorChanges.incrementAndGet()
+          failedWrites.remove(write.key)
+          // One session edits one note: its draft's older failures are superseded too.
+          failedWrites.remove("draft:${write.session}")
+        }
+      } catch (error: Throwable) {
+        if (error !is CancellationException) failedWrites[write.key] = write
+        throw error
+      }
+    }
+
+  // Guarded by writeMutex (see persistEditorWrite).
+  private suspend fun writeEditorText(write: EditorWrite): LocalNote? {
+    val noteId = (write.noteId ?: writtenDrafts[write.session])?.let { replacedNoteIds[it] ?: it }
+    val hasText = write.title.isNotBlank() || write.body.isNotBlank()
+    return when {
+      noteId != null ->
+        repository.updateNoteContent(noteId, write.title, write.body)
+          // Deleted elsewhere (e.g. by a sync) while open here: keep the text as a new note.
+          ?: if (hasText) {
+            repository.createBlankNote(write.title, write.body, write.notebookId).also {
+              replacedNoteIds[noteId] = it.id
+            }
+          } else {
+            null
+          }
+      hasText ->
+        repository.createBlankNote(write.title, write.body, write.notebookId).also {
+          writtenDrafts[write.session] = it.id
+        }
+      else -> null
+    }
   }
 
   private suspend fun saveEditorNow() {
     val current = selectedNote
+    val generation = sessionGeneration
+    val write = currentEditorWrite()
+    val pending = startEditorWrite(write)
     val saved =
-      if (current != null) {
-        repository.updateNoteContent(current.id, titleValue, bodyValue)
-      } else if (titleValue.trim().isNotEmpty() || bodyValue.trim().isNotEmpty()) {
-        repository.createBlankNote(titleValue, bodyValue, draftNotebookId())
-      } else {
-        null
+      try {
+        pending.await()
+      } catch (error: CancellationException) {
+        throw error
+      } catch (error: Throwable) {
+        notifySaveFailed(error)
+        return
       }
+    // Signed out meanwhile: the decrypted note must not reappear in the cleared workspace.
+    if (generation != sessionGeneration) return
     if (saved != null) {
-      selectedNote = saved
+      if (write.noteId != null && saved.id != write.noteId && selectedNote?.id == write.noteId) {
+        notify("info", "Note was deleted elsewhere", "Your text was kept as a new note.")
+      }
+      // The editor may have moved to another note while this write ran.
+      if (write.session == editorSession) selectedNote = saved
       mergeSavedNote(saved)
       if (saved.syncStatus == "pending") pendingSyncCount = maxOf(pendingSyncCount, 1)
       scheduleSyncAfterLocalChange()
@@ -1948,6 +2397,23 @@ class NotesController(private val repository: NotesRepository, private val scope
       refresh()
       scheduleSyncAfterLocalChange()
     }
+  }
+
+  // Runs [block] and returns its failure instead of throwing it (an uncaught one would crash the
+  // app); cancellation still propagates.
+  private inline fun catchFailure(block: () -> Unit): Throwable? =
+    try {
+      block()
+      null
+    } catch (error: CancellationException) {
+      throw error
+    } catch (error: Throwable) {
+      error
+    }
+
+  // The text stays in failedWrites: the next edit of that note, sign-out or closing retries it.
+  private fun notifySaveFailed(error: Throwable) {
+    notify("error", "Could not save note", error.message ?: "Your text is still open here.")
   }
 
   private fun mergeSavedNote(note: LocalNote) {
@@ -1969,13 +2435,24 @@ class NotesController(private val repository: NotesRepository, private val scope
     }
   }
 
-  private fun draftNotebookId(): String? =
+  // The notebook shown when the first text was typed into this editor session (scheduleSave runs
+  // on every input): a draft stays there even if the list switches to another notebook before the
+  // first save.
+  private fun draftNotebookId(): String? {
+    draftNotebook
+      ?.takeIf { it.first == editorSession }
+      ?.let {
+        return it.second
+      }
+    return filterNotebookId().also { draftNotebook = editorSession to it }
+  }
+
+  private fun filterNotebookId(): String? =
     if (filterId in setOf("all", NOTE_FILTER_FAVORITES_ID, "unfiled", "trash")) null else filterId
 
   private fun resetHistory() {
     undoStack = emptyList()
     redoStack = emptyList()
-    lastSnapshot = titleValue to bodyValue
     lastUndoSnapshotAt = 0L
     lastUndoSnapshotField = ""
   }
@@ -2022,18 +2499,25 @@ class NotesController(private val repository: NotesRepository, private val scope
       expireSession("Sign in again to sync encrypted notes")
       return
     }
+    val generation = sessionGeneration
     try {
       val (user, expiresAt) = repository.validateSession(token)
+      // Signed out while validating: do not bring the old session back.
+      if (generation != sessionGeneration) return
       repository.setStoredSession(StoredSession(token, user, expiresAt))
       applyUser(user)
       hasToken = true
       refreshAccount()
       syncNow()
+    } catch (error: CancellationException) {
+      throw error
     } catch (error: AuthException) {
+      if (generation != sessionGeneration) return
       repository.recordSyncError(error, "Session resume")
       refresh()
       expireSession(error.message ?: "Sign-in expired")
     } catch (error: Throwable) {
+      if (generation != sessionGeneration) return
       repository.recordSyncError(error, "Session resume")
       refresh()
       syncMessage = error.message ?: "Sync failed"
@@ -2063,6 +2547,7 @@ class NotesController(private val repository: NotesRepository, private val scope
     openLogin: Boolean = false,
     clearEncryptionKeyMaterial: Boolean = false,
   ) {
+    sessionGeneration += 1
     repository.clearStoredSession(clearEncryptionKeyMaterial)
     hasToken = false
     accountUsername = ""
@@ -2082,6 +2567,7 @@ class NotesController(private val repository: NotesRepository, private val scope
     signupRecoveryMessage = ""
     preparedSignupRecoveryKit = null
     accountPanel = null
+    recoveryPasswordValue = ""
     accountProfileEditing = false
     accountPasswordEditing = false
     accountTotpEditing = false
@@ -2197,34 +2683,67 @@ class NotesController(private val repository: NotesRepository, private val scope
     if (action != null) notificationActions = notificationActions + (id to action)
     notifications = next
     scope.launch {
-      delay(if (kind == "error") 7000 else 4200)
+      // Leave time to reach an action such as Undo.
+      delay(if (kind == "error" || action != null) 7000 else 4200)
       dismissNotification(id)
     }
   }
 
-  private fun notifyNotesMovedToTrash(noteIds: List<String>, reopenFirstRestoredNote: Boolean) {
-    val ids = noteIds.distinct()
+  // trashedAt comes from each trash write and identifies that operation, so Undo only reverses
+  // it, not a later trash of the same note.
+  private fun notifyNotesMovedToTrash(trashedAt: Map<String, String>, reopenNoteId: String?) {
+    val ids = trashedAt.keys
     if (ids.isEmpty()) return
     notify(
       "info",
       if (ids.size == 1) "Moved to Trash" else "${ids.size} notes moved to Trash",
       actionLabel = "Undo",
     ) {
-      restoreTrashedNotes(ids, reopenFirstRestoredNote)
+      restoreTrashedNotes(trashedAt, reopenNoteId)
     }
   }
 
-  private fun restoreTrashedNotes(noteIds: List<String>, reopenFirstRestoredNote: Boolean) {
-    if (noteIds.isEmpty()) return
+  private fun restoreTrashedNotes(trashedAt: Map<String, String>, reopenNoteId: String?) {
+    if (trashedAt.isEmpty()) return
     scope.launch {
-      noteIds.forEach { repository.restoreNote(it) }
-      selectedNoteIds = selectedNoteIds - noteIds.toSet()
+      val restoredIds = mutableListOf<String>()
+      try {
+        // The repository compares against the stored record, so a later trash of the same note
+        // (e.g. from a sync) is never reversed by this Undo.
+        trashedAt.forEach { (id, at) -> if (repository.restoreNote(id, at)) restoredIds += id }
+      } catch (error: CancellationException) {
+        throw error
+      } catch (error: Throwable) {
+        // Notes restored so far stay restored; Retry skips them and restores the rest.
+        notify(
+          "error",
+          "Undo failed",
+          error.message ?: "Some notes are still in Trash",
+          actionLabel = "Retry",
+        ) {
+          restoreTrashedNotes(trashedAt, reopenNoteId)
+        }
+      }
+      if (restoredIds.isEmpty()) {
+        refresh()
+        return@launch
+      }
+      selectedNoteIds = selectedNoteIds - restoredIds.toSet()
       filterId = "all"
       refresh()
-      if (reopenFirstRestoredNote) {
-        noteIds.firstOrNull()?.let { id -> notes.firstOrNull { it.id == id }?.let(::selectNote) }
-      }
+      reopenNoteId
+        ?.takeIf { it in restoredIds }
+        ?.let { id -> notes.firstOrNull { it.id == id }?.let(::selectNote) }
       scheduleSyncAfterLocalChange()
+    }
+  }
+
+  private fun discardInterruptedDocument(uri: Uri, resolver: ContentResolver, title: String) {
+    scope.launch {
+      withContext(Dispatchers.IO) {
+        runCatching { DocumentsContract.deleteDocument(resolver, uri) }
+      }
+      notify("error", title, "The app was restarted while choosing the file. Try again.")
     }
   }
 
@@ -2343,8 +2862,9 @@ class NotesController(private val repository: NotesRepository, private val scope
   }
 
   private suspend fun compileManuscript(notebookId: String): Manuscript {
-    // The editor may still hold unsaved text from the last few hundred ms.
-    flushPendingSave()
+    // The editor may still hold unsaved text from the last few hundred ms; it must be in the
+    // export.
+    flushPendingSaveOrThrow()
     val (title, sourceNotes) = repository.loadNotebookManuscriptSource(notebookId)
     val manuscript = buildManuscript(title, sourceNotes, manuscriptOptions)
     if (manuscript.sections.isEmpty()) error("This notebook has no notes to export")
@@ -2380,12 +2900,13 @@ class NotesController(private val repository: NotesRepository, private val scope
   }
 
   /** Syncs and compiles, then asks the UI to pick where to save the DOCX. */
-  fun prepareManuscriptDocx(onReady: (String) -> Unit) {
+  fun prepareManuscriptDocx() {
     val notebookId = manuscriptNotebookId ?: return
     runManuscriptAction(ManuscriptAction.DOCX) { manuscript, _, synced ->
       preparedManuscriptDocx = PreparedManuscriptDocx(manuscript, synced)
       repository.setPendingManuscriptDocx(notebookId, manuscriptOptions)
-      onReady(manuscriptFileName(manuscript.title, "docx"))
+      documentRequest =
+        DocumentRequest(DocumentPicker.ManuscriptDocx, manuscriptFileName(manuscript.title, "docx"))
     }
   }
 
@@ -2396,7 +2917,7 @@ class NotesController(private val repository: NotesRepository, private val scope
     if (uri == null || (prepared == null && pending == null)) return
     scope.launch {
       runCatching {
-          // After the activity was recreated while the picker was open, rebuild the manuscript
+          // After the app process was restarted while the picker was open, rebuild the manuscript
           // from the stored request (from this device's copy).
           val manuscript =
             prepared?.manuscript
@@ -2475,3 +2996,19 @@ private class PreparedManuscriptDocx(val manuscript: Manuscript, val synced: Exp
 
 // Exports sync first; past this, they use this device's copy.
 private const val EXPORT_SYNC_TIMEOUT_MS = 20_000L
+private const val CLOSE_SAVE_TIMEOUT_MS = 10_000L
+
+data class ConfirmRequest(
+  val title: String,
+  val message: String,
+  val confirmLabel: String,
+  val onConfirm: () -> Unit,
+)
+
+enum class DocumentPicker {
+  MarkdownExport,
+  RecoveryKit,
+  ManuscriptDocx,
+}
+
+data class DocumentRequest(val picker: DocumentPicker, val fileName: String)

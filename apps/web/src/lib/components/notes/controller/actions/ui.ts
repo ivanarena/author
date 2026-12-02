@@ -149,15 +149,6 @@ export function setSettingsSection(
   controller.settingsSection = section;
 }
 
-export function changeSort(
-  controller: NotesUiActionController,
-  event: Event
-): void {
-  controller.noteSort = (event.currentTarget as HTMLSelectElement)
-    .value as NoteSort;
-  setStoredSort(controller.noteSort);
-}
-
 export function setNoteSort(
   controller: NotesUiActionController,
   sort: NoteSort

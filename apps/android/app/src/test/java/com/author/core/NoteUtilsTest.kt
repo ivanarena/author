@@ -117,6 +117,29 @@ class NoteUtilsTest {
   }
 
   @Test
+  fun linksToDeletedNotebooksCountAsUnfiled() {
+    val orphan = note("orphan", title = "Orphan", notebookIds = listOf("gone"), notebookId = "gone")
+    val live = setOf("work")
+    assertEquals(
+      listOf("orphan"),
+      filterNotesForView(listOf(orphan), emptyList(), "unfiled", live).map { it.id },
+    )
+    assertEquals(1, countNotesByNotebook(listOf(orphan), live)[""])
+    assertEquals(emptyList<LocalNote>(), filterNotesForView(listOf(orphan), emptyList(), "unfiled"))
+    // The advanced Unfiled filter agrees with the sidebar.
+    assertEquals(
+      listOf("orphan"),
+      filterNotesByAdvancedFilters(
+          listOf(orphan),
+          setOf(NOTE_FILTER_UNFILED_ID),
+          emptySet(),
+          activeNotebookIds = live,
+        )
+        .map { it.id },
+    )
+  }
+
+  @Test
   fun sortNotesUsesExpectedModes() {
     val notes =
       listOf(
@@ -128,6 +151,84 @@ class NoteUtilsTest {
     assertEquals(listOf("new", "middle", "old"), sortNotes(notes, "date-desc").map { it.id })
     assertEquals(listOf("middle", "new", "old"), sortNotes(notes, "az").map { it.id })
     assertEquals(listOf("old", "new", "middle"), sortNotes(notes, "za").map { it.id })
+  }
+
+  @Test
+  fun createdSortOrdersAndGroupsByCreationDate() {
+    val now = Instant.parse("2026-05-07T12:00:00Z")
+    val notes =
+      listOf(
+        note(
+          "old-edited",
+          title = "Old",
+          createdAt = "2026-04-01T10:00:00Z",
+          updatedAt = "2026-05-07T11:00:00Z",
+        ),
+        note(
+          "new",
+          title = "New",
+          createdAt = "2026-05-07T10:00:00Z",
+          updatedAt = "2026-05-07T10:00:00Z",
+        ),
+        note(
+          "middle",
+          title = "Middle",
+          createdAt = "2026-05-06T10:00:00Z",
+          updatedAt = "2026-05-06T10:00:00Z",
+        ),
+      )
+
+    assertEquals(listOf("old-edited", "new", "middle"), sortNotes(notes, "date-desc").map { it.id })
+    val created = sortNotes(notes, "created-desc")
+    assertEquals(listOf("new", "middle", "old-edited"), created.map { it.id })
+    assertEquals(
+      listOf("Today" to listOf("new"), "Yesterday" to listOf("middle")),
+      groupNotesByDateRange(created, "created-desc", now).take(2).map { (label, group) ->
+        label to group.map { it.id }
+      },
+    )
+    assertEquals(
+      listOf(2, 1),
+      groupNotes(created, "created-desc", "month", now).map { (_, group) -> group.size },
+    )
+  }
+
+  @Test
+  fun dateSortsCompareInstantsAcrossTimestampPrecision() {
+    val notes =
+      listOf(
+        note(
+          "whole-second",
+          title = "A",
+          createdAt = "2026-05-07T12:00:00Z",
+          updatedAt = "2026-05-07T12:00:00Z",
+        ),
+        note(
+          "later-fraction",
+          title = "B",
+          createdAt = "2026-05-07T12:00:00.100Z",
+          updatedAt = "2026-05-07T12:00:00.100Z",
+        ),
+      )
+
+    assertEquals(
+      listOf("later-fraction", "whole-second"),
+      sortNotes(notes, "created-desc").map { it.id },
+    )
+    assertEquals(
+      listOf("later-fraction", "whole-second"),
+      sortNotes(notes, "date-desc").map { it.id },
+    )
+
+    val withinOneMillisecond =
+      listOf(
+        note("earlier", title = "A", createdAt = "2026-05-07T12:00:00.100200Z"),
+        note("later", title = "B", createdAt = "2026-05-07T12:00:00.100300Z"),
+      )
+    assertEquals(
+      listOf("later", "earlier"),
+      sortNotes(withinOneMillisecond, "created-desc").map { it.id },
+    )
   }
 
   @Test
@@ -444,6 +545,7 @@ class NoteUtilsTest {
     notebookId: String? = null,
     updatedAt: String = "2026-05-07T12:00:00Z",
     trashedAt: String? = null,
+    createdAt: String = "2026-05-01T12:00:00Z",
   ) =
     LocalNote(
       id = id,
@@ -453,7 +555,7 @@ class NoteUtilsTest {
       bodyHash = null,
       notebookIds = notebookIds,
       notebookId = notebookId,
-      createdAt = "2026-05-01T12:00:00Z",
+      createdAt = createdAt,
       updatedAt = updatedAt,
       deletedAt = null,
       trashedAt = trashedAt,

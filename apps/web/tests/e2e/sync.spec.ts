@@ -517,7 +517,7 @@ test('keeps the note list open until the pointer moves toward the editor', async
   const sortLabel = notesPanel
     .getByRole('button', { name: /Sort and group notes:/ })
     .locator('span');
-  await expect(sortLabel).toHaveText('Date · Recent');
+  await expect(sortLabel).toHaveText('Updated · Recent');
   await expect
     .poll(() =>
       sortLabel.evaluate(
@@ -740,6 +740,10 @@ test('updates note list pressed states from visible actions', async ({
   );
 
   const notesPanel = page.getByRole('complementary', { name: 'Notes' });
+  // The first note was started inside the new notebook; start the second
+  // from All notes so it is unfiled and the selection is mixed.
+  await hoverMenusThroughBridge(page);
+  await page.locator('nav').getByRole('button', { name: 'All notes' }).click();
   await notesPanel.getByRole('button', { name: 'New note' }).click();
   await expect(page.getByLabel('Note title')).toHaveValue('');
   await page.getByLabel('Note title').fill(secondTitle);
@@ -785,31 +789,35 @@ test('updates note list pressed states from visible actions', async ({
   ).toBeVisible();
   await expect(firstRow).toHaveCSS('box-shadow', 'none');
 
-  const [firstRowBox, firstCheckboxBox, selectionSummaryBox, newNoteButtonBox] =
+  const [firstCheckboxBox, selectionSummaryBox, newNoteButtonBox] =
     await Promise.all([
-      firstRow.boundingBox(),
       firstRow.locator('input[type="checkbox"]').boundingBox(),
       selectionSummary.boundingBox(),
       notesPanel.getByRole('button', { name: 'New note' }).boundingBox()
     ]);
-  if (
-    !firstRowBox ||
-    !firstCheckboxBox ||
-    !selectionSummaryBox ||
-    !newNoteButtonBox
-  ) {
+  if (!firstCheckboxBox || !selectionSummaryBox || !newNoteButtonBox) {
     throw new Error('Selection controls are not visible');
   }
   expect(newNoteButtonBox.x).toBeGreaterThan(
     selectionSummaryBox.x + selectionSummaryBox.width
   );
+  // The checkbox sits on the title line, not the middle of the tall row.
+  const firstTitleBox = await firstRow.locator('.note-title').boundingBox();
+  if (!firstTitleBox) throw new Error('Note title is not visible');
   expect(
     Math.abs(
-      firstRowBox.y +
-        firstRowBox.height / 2 -
+      firstTitleBox.y +
+        firstTitleBox.height / 2 -
         (firstCheckboxBox.y + firstCheckboxBox.height / 2)
     )
-  ).toBeLessThanOrEqual(2);
+  ).toBeLessThanOrEqual(3);
+
+  // A mixed selection: only the first note is in the notebook so far.
+  const secondRow = notesPanel.getByRole('listitem').filter({
+    hasText: secondTitle
+  });
+  await expect(firstRow.getByText(notebookName)).toBeVisible();
+  await expect(secondRow.getByText(notebookName)).toHaveCount(0);
 
   await notesPanel
     .getByRole('button', { name: 'Move selected to notebook' })
@@ -828,6 +836,8 @@ test('updates note list pressed states from visible actions', async ({
     .getByRole('menuitemcheckbox', { name: notebookName })
     .click();
 
+  // The unfiled second note gains the notebook; the first keeps it.
+  await expect(secondRow.getByText(notebookName)).toBeVisible();
   await expect(firstRow.getByText(notebookName)).toBeVisible();
   await notesPanel
     .getByRole('button', { name: 'Move selected to notebook' })
@@ -1348,7 +1358,6 @@ test('exports a notebook as a manuscript DOCX and print layout @cross-browser', 
   await page.getByRole('button', { name: 'New notebook' }).click();
   await page.getByPlaceholder('Notebook name').fill(notebookName);
   await page.getByRole('button', { name: 'Create notebook' }).click();
-
   const notesPanel = page.getByRole('complementary', { name: 'Notes' });
   const poems = [
     { title: 'Poem 10', body: 'tenth poem\n\n  indented stanza' },
@@ -1364,12 +1373,13 @@ test('exports a notebook as a manuscript DOCX and print layout @cross-browser', 
     await page.getByLabel('Note body').fill(poem.body);
     await expectBrowserStoredEncryptedNote(page, poem.title, poem.body);
   }
-  // New notes start unfiled; file the second poem from the editor menu.
-  await page.getByLabel('Note body').click({ button: 'right' });
-  await page
-    .getByRole('group', { name: 'Notebook links' })
-    .getByRole('menuitemcheckbox', { name: notebookName })
-    .click();
+  // A note started with New note inside the notebook stays in it.
+  await page.getByRole('button', { name: 'Note actions' }).click();
+  await expect(
+    page
+      .getByRole('group', { name: 'Notebook links' })
+      .getByRole('menuitemcheckbox', { name: notebookName })
+  ).toHaveAttribute('aria-checked', 'true');
   await page.keyboard.press('Escape');
 
   await hoverMenusThroughBridge(page);
@@ -1579,7 +1589,7 @@ test("syncs before a manuscript export so other devices' edits are included @cro
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
 });
 
-test('note menu is accessible and returns focus to the editor', async ({
+test('note menu is accessible and returns focus to its button', async ({
   page
 }) => {
   await page.goto('/');
@@ -1593,8 +1603,33 @@ test('note menu is accessible and returns focus to the editor', async ({
     'Some text to keep the caret in'
   );
 
+  // Right-click in the text keeps the browser's own menu (cut, copy, paste,
+  // spelling): the event is not cancelled. The note menu opens from the
+  // toolbar.
+  // Read on window at the end of bubbling, after every app listener.
+  await page.evaluate(() => {
+    window.addEventListener(
+      'contextmenu',
+      (event) => {
+        (window as unknown as { contextDefault?: boolean }).contextDefault =
+          !event.defaultPrevented;
+      },
+      { once: true }
+    );
+  });
   await body.click({ button: 'right' });
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () => (window as unknown as { contextDefault?: boolean }).contextDefault
+      )
+    )
+    .toBe(true);
   const menu = page.getByRole('menu', { name: `${title} actions` });
+  await expect(menu).toHaveCount(0);
+  const noteActions = page.getByRole('button', { name: 'Note actions' });
+  await noteActions.focus();
+  await page.keyboard.press('Enter');
   await expect(menu).toBeVisible();
   const axe = await new AxeBuilder({ page }).include('.context-menu').analyze();
   expect(axe.violations).toEqual([]);
@@ -1606,9 +1641,39 @@ test('note menu is accessible and returns focus to the editor', async ({
       )
     )
     .toBe(true);
+  // Arrow keys move between the items, wrapping at the ends.
+  const focusedItem = () =>
+    page.evaluate(() => document.activeElement?.textContent?.trim() ?? '');
+  const firstItem = await focusedItem();
+  await page.keyboard.press('ArrowDown');
+  await expect.poll(focusedItem).not.toBe(firstItem);
+  await page.keyboard.press('ArrowUp');
+  await expect.poll(focusedItem).toBe(firstItem);
+  await page.keyboard.press('End');
+  const lastItem = await focusedItem();
+  expect(lastItem).not.toBe(firstItem);
+  await page.keyboard.press('ArrowDown');
+  await expect.poll(focusedItem).toBe(firstItem);
+
+  // In the menu's notebook name field, Home and arrows edit the text; they
+  // do not move between menu items.
+  await menu.getByRole('menuitem', { name: 'New notebook' }).click();
+  const nameField = menu.getByPlaceholder('Notebook name');
+  await expect(nameField).toBeFocused();
+  await nameField.fill('Field notes');
+  await page.keyboard.press('Home');
+  await expect(nameField).toBeFocused();
+  await expect
+    .poll(() =>
+      nameField.evaluate((input: HTMLInputElement) => input.selectionStart)
+    )
+    .toBe(0);
+  await page.keyboard.press('ArrowDown');
+  await expect(nameField).toBeFocused();
+
   await page.keyboard.press('Escape');
   await expect(menu).toHaveCount(0);
-  await expect(body).toBeFocused();
+  await expect(noteActions).toBeFocused();
 });
 
 test('opens the notebook menu with a touch long-press @mobile', async ({
@@ -2043,15 +2108,416 @@ test('keeps the editor usable on a narrow mobile viewport @mobile', async ({
     height: '6px',
     borderRadius: '50%'
   });
+  // Narrow screens wrap the metadata instead of hiding it in a horizontal
+  // scroller: touch has no hover to reveal it, and a horizontal swipe changes
+  // the note.
   await expect
     .poll(() =>
       metadataStrip.evaluate(
-        (element) => element.scrollWidth > element.clientWidth
+        (element) => element.scrollWidth <= element.clientWidth
       )
     )
     .toBe(true);
-  await metadataStrip.hover();
+  // Every item is shown in full inside the strip (none hidden or squeezed to
+  // nothing), and the items that do not fit on one line wrap to the next.
+  const layout = await metadataStrip.evaluate((strip) => {
+    const box = strip.getBoundingClientRect();
+    const items = Array.from(strip.children).map((item) => {
+      const rect = item.getBoundingClientRect();
+      return {
+        text: item.textContent?.trim() ?? '',
+        visible: getComputedStyle(item).display !== 'none',
+        width: rect.width,
+        // Text cut off inside its own box (ellipsis) also counts as hidden.
+        clipped: item.scrollWidth > item.clientWidth + 1,
+        inside:
+          rect.left >= box.left - 1 &&
+          rect.right <= box.right + 1 &&
+          rect.bottom <= box.bottom + 1,
+        top: Math.round(rect.top)
+      };
+    });
+    const totalWidth = items.reduce((sum, item) => sum + item.width, 0);
+    return { items, overflowsOneLine: totalWidth > box.width };
+  });
+  expect(layout.items.length).toBeGreaterThan(2);
+  for (const item of layout.items) {
+    expect(item, item.text).toMatchObject({
+      visible: true,
+      inside: true,
+      clipped: false
+    });
+    expect(item.width, item.text).toBeGreaterThan(0);
+  }
+  if (layout.overflowsOneLine) {
+    expect(new Set(layout.items.map((item) => item.top)).size).toBeGreaterThan(
+      1
+    );
+  }
+});
+
+test('asks before deleting a note permanently and keeps it on Cancel', async ({
+  page
+}) => {
+  await page.goto('/');
+  await waitForDraftEditorReady(page);
+  const title = `Delete confirm ${Date.now()}`;
+  await page.getByLabel('Note title').fill(title);
+  await page.getByLabel('Note body').fill('Text that must not vanish');
+  await expectBrowserStoredEncryptedNote(
+    page,
+    title,
+    'Text that must not vanish'
+  );
+
+  await page.getByRole('button', { name: 'Note actions' }).click();
+  await page.getByRole('menuitem', { name: 'Move to Trash' }).click();
+  await hoverMenusThroughBridge(page);
+  await page
+    .locator('nav')
+    .getByRole('button', { name: /^Trash/ })
+    .click();
+  const notesPanel = page.getByRole('complementary', { name: 'Notes' });
+  const row = notesPanel.getByRole('listitem').filter({ hasText: title });
+  await expect(row).toBeVisible();
+
+  const dialog = page.getByRole('alertdialog', {
+    name: 'Delete note permanently?'
+  });
+  const askToDelete = async () => {
+    await row.hover();
+    await row.getByRole('button', { name: 'Delete permanently' }).click();
+    await expect(dialog).toBeVisible();
+  };
+
+  // Cancel takes the initial focus; Escape and Cancel both keep the note.
+  await askToDelete();
+  await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await expect(row).toBeVisible();
+  await askToDelete();
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(row).toBeVisible();
+
+  await askToDelete();
+  await dialog.getByRole('button', { name: 'Delete permanently' }).click();
+  await expect(row).toHaveCount(0);
+
+  await page.reload();
+  await waitForDraftEditorReady(page);
+  await hoverMenusThroughBridge(page);
+  await page
+    .locator('nav')
+    .getByRole('button', { name: /^Trash/ })
+    .click();
+  await expect(
+    notesPanel.getByRole('listitem').filter({ hasText: title })
+  ).toHaveCount(0);
+  // Gone for good, not restored.
+  await page.locator('nav').getByRole('button', { name: 'All notes' }).click();
+  await expect(
+    notesPanel.getByRole('listitem').filter({ hasText: title })
+  ).toHaveCount(0);
+});
+
+test('Undo brings back a note moved to Trash', async ({ page }) => {
+  await page.goto('/');
+  await waitForDraftEditorReady(page);
+  const title = `Undo trash ${Date.now()}`;
+  const body = 'Back from the Trash';
+  await page.getByLabel('Note title').fill(title);
+  await page.getByLabel('Note body').fill(body);
+  await expectBrowserStoredEncryptedNote(page, title, body);
+
+  await page.getByRole('button', { name: 'Note actions' }).click();
+  const trashCount = page
+    .locator('nav .nav-row')
+    .filter({ hasText: 'Trash' })
+    .locator('.nav-count');
+  const trashedBefore = Number(await trashCount.textContent());
+  await page.getByRole('menuitem', { name: 'Move to Trash' }).click();
+  await expect(page.getByLabel('Note title')).not.toHaveValue(title);
+  // It really is in the Trash before Undo (checked without navigating, so
+  // the notification cannot time out meanwhile).
+  await expect(trashCount).toHaveText(String(trashedBefore + 1));
+  await page.locator('.notification-action', { hasText: 'Undo' }).click();
+
+  // The note that was open comes back into the editor, out of the Trash.
+  await expect(page.getByLabel('Note title')).toHaveValue(title);
+  await expect(page.getByLabel('Note body')).toHaveValue(body);
+  await expect(trashCount).toHaveText(String(trashedBefore));
+
+  await page.reload();
+  await waitForDraftEditorReady(page);
+  await hoverMenusThroughBridge(page);
+  const notesPanel = page.getByRole('complementary', { name: 'Notes' });
+  await page.locator('nav').getByRole('button', { name: 'All notes' }).click();
+  await expect(
+    notesPanel.getByRole('listitem').filter({ hasText: title })
+  ).toBeVisible();
+  await page
+    .locator('nav')
+    .getByRole('button', { name: /^Trash/ })
+    .click();
+  await expect(
+    notesPanel.getByRole('listitem').filter({ hasText: title })
+  ).toHaveCount(0);
+});
+
+test('sort menu works from the keyboard and keeps the choice', async ({
+  page
+}) => {
+  await page.goto('/');
+  await waitForDraftEditorReady(page);
+  // Two notes whose orders differ: "older" is created first but edited last.
+  const tag = `Sort order ${Date.now()}`;
+  const older = `${tag} older`;
+  const newer = `${tag} newer`;
+  await page.getByLabel('Note title').fill(older);
+  await page.getByLabel('Note body').fill('Created first');
+  await expectBrowserStoredEncryptedNote(page, older, 'Created first');
+  await hoverMenusThroughBridge(page);
+  const notesPanel = page.getByRole('complementary', { name: 'Notes' });
+  await notesPanel.getByRole('button', { name: 'New note' }).click();
+  await expect(page.getByLabel('Note title')).toHaveValue('');
+  await page.getByLabel('Note title').fill(newer);
+  await page.getByLabel('Note body').fill('Created second');
+  await expectBrowserStoredEncryptedNote(page, newer, 'Created second');
+  await hoverMenusThroughBridge(page);
+  await notesPanel
+    .getByRole('listitem')
+    .filter({ hasText: older })
+    .locator('.note-title')
+    .click();
+  await expect(page.getByLabel('Note title')).toHaveValue(older);
+  await page.getByLabel('Note body').fill('Created first, edited last');
+  await expectBrowserStoredEncryptedNote(
+    page,
+    older,
+    'Created first, edited last'
+  );
+  await hoverMenusThroughBridge(page);
+  await notesPanel.getByRole('searchbox', { name: 'Search notes' }).fill(tag);
+  const rowOrder = () =>
+    notesPanel.getByRole('listitem').locator('.note-title').allInnerTexts();
+  await expect.poll(rowOrder).toEqual([older, newer]);
+
+  const trigger = notesPanel.getByRole('button', {
+    name: /Sort and group notes:/
+  });
+  await expect(trigger.locator('span')).toHaveText('Updated · Recent');
+
+  // Arrow keys open the menu on the checked option and move between options.
+  await trigger.focus();
+  await page.keyboard.press('ArrowDown');
+  const menu = notesPanel.getByRole('menu', { name: 'Sort and group notes' });
+  await expect(
+    menu.getByRole('menuitemradio', { name: 'Recently updated' })
+  ).toBeFocused();
+  await page.keyboard.press('ArrowDown');
+  await expect(
+    menu.getByRole('menuitemradio', { name: 'Recently created' })
+  ).toBeFocused();
+  await page.keyboard.press('End');
+  await expect(menu.getByRole('menuitemradio').last()).toBeFocused();
+  await page.keyboard.press('Home');
+  await expect(
+    menu.getByRole('menuitemradio', { name: 'Recently updated' })
+  ).toBeFocused();
+
+  // Escape closes the menu and returns focus to its button.
+  await page.keyboard.press('Escape');
+  await expect(menu).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('Enter');
+  await expect(menu).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+  await expect(trigger.locator('span')).toHaveText('Created · Recent');
+  await expect.poll(rowOrder).toEqual([newer, older]);
+
+  await page.reload();
+  await waitForDraftEditorReady(page);
+  await hoverMenusThroughBridge(page);
+  await expect(
+    notesPanel
+      .getByRole('button', { name: /Sort and group notes:/ })
+      .locator('span')
+  ).toHaveText('Created · Recent');
+  await notesPanel.getByRole('searchbox', { name: 'Search notes' }).fill(tag);
+  await expect.poll(rowOrder).toEqual([newer, older]);
+  await notesPanel
+    .getByRole('button', { name: /Sort and group notes:/ })
+    .click();
+  await expect(
+    notesPanel.getByRole('menuitemradio', { name: 'Recently created' })
+  ).toHaveAttribute('aria-checked', 'true');
+});
+
+test('reaches every navigation row on a short phone screen', async ({
+  page
+}) => {
+  await page.setViewportSize({ width: 320, height: 400 });
+  await page.goto('/');
+  await waitForDraftEditorReady(page);
+  const nav = page.locator('nav');
+  // Playwright clicks only when the row itself receives the click, so a row
+  // covered by the pinned Trash row fails here.
+  for (const name of ['All notes', 'Favorites', 'Unfiled', 'Trash']) {
+    const button = nav.getByRole('button', { name: new RegExp(`^${name}`) });
+    if (!(await button.isVisible())) {
+      await page.getByRole('button', { name: 'Show menus' }).click();
+    }
+    await button.click();
+    await expect(
+      nav.locator('.nav-row.active').getByRole('button', { name })
+    ).toBeVisible();
+  }
+});
+
+for (const viewport of [
+  { width: 320, height: 400 },
+  { width: 667, height: 320 }
+]) {
+  test(`opens a note from the list on a ${viewport.width}x${viewport.height} phone screen`, async ({
+    page
+  }) => {
+    await page.setViewportSize(viewport);
+    await page.goto('/');
+    await waitForDraftEditorReady(page);
+    const notesPanel = page.getByRole('complementary', { name: 'Notes' });
+    const searchbox = notesPanel.getByRole('searchbox', {
+      name: 'Search notes'
+    });
+    const showList = async () => {
+      if (!(await searchbox.isVisible())) {
+        await page.getByRole('button', { name: 'Show menus' }).click();
+      }
+    };
+    const stamp = Date.now();
+    const first = `Short ${viewport.width} first ${stamp}`;
+    const second = `Short ${viewport.width} second ${stamp}`;
+    await page.getByLabel('Note title').fill(first);
+    await page.getByLabel('Note body').fill('First note');
+    await expectBrowserStoredEncryptedNote(page, first, 'First note');
+    await showList();
+    await notesPanel.getByRole('button', { name: 'New note' }).click();
+    await expect(page.getByLabel('Note title')).toHaveValue('');
+    await page.getByLabel('Note title').fill(second);
+    await page.getByLabel('Note body').fill('Second note');
+    await expectBrowserStoredEncryptedNote(page, second, 'Second note');
+
+    // The row itself must take the click (not be clipped or covered), with
+    // and without a search.
+    const open = async (title: string, search: string) => {
+      await showList();
+      await searchbox.fill(search);
+      const row = notesPanel
+        .getByRole('listitem')
+        .filter({ hasText: title })
+        .locator('.note-title');
+      await expect(row).toBeAttached();
+      // Scroll like a user (the wheel, like a finger, moves only containers
+      // that can be scrolled), then tap where the row is. Playwright's own
+      // click would scroll even a clipped container into view.
+      const inPanel = async () => {
+        const [rowBox, panelBox] = await Promise.all([
+          row.boundingBox(),
+          notesPanel.boundingBox()
+        ]);
+        if (!rowBox || !panelBox) return null;
+        const centerY = rowBox.y + rowBox.height / 2;
+        return centerY > panelBox.y && centerY < panelBox.y + panelBox.height
+          ? { x: rowBox.x + Math.min(rowBox.width / 2, 40), y: centerY }
+          : null;
+      };
+      const panelBox = await notesPanel.boundingBox();
+      if (!panelBox) throw new Error('Notes panel is not visible');
+      await page.mouse.move(
+        panelBox.x + panelBox.width / 2,
+        panelBox.y + panelBox.height - 12
+      );
+      let point = await inPanel();
+      for (let step = 0; !point && step < 10; step += 1) {
+        await page.mouse.wheel(0, 80);
+        await page.waitForTimeout(50);
+        point = await inPanel();
+      }
+      if (!point) throw new Error(`"${title}" cannot be scrolled into view`);
+      await page.mouse.click(point.x, point.y);
+      await expect(page.getByLabel('Note title')).toHaveValue(title);
+    };
+    await open(first, '');
+    await open(second, '');
+    await open(first, first);
+  });
+}
+
+test('opens the selected-notes notebook menu in view on a short phone screen', async ({
+  page
+}) => {
+  await page.setViewportSize({ width: 320, height: 400 });
+  await page.goto('/');
+  await waitForDraftEditorReady(page);
+  const notesPanel = page.getByRole('complementary', { name: 'Notes' });
+  const showList = async () => {
+    const menuButton = page.getByRole('button', { name: 'Show menus' });
+    if ((await menuButton.getAttribute('aria-expanded')) !== 'true') {
+      await menuButton.click();
+    }
+    await expect(notesPanel.getByRole('searchbox')).toBeVisible();
+  };
+  const stamp = Date.now();
+  const titles = ['one', 'two', 'three'].map((n) => `Batch ${n} ${stamp}`);
+  for (const [index, title] of titles.entries()) {
+    if (index > 0) {
+      await showList();
+      await notesPanel.getByRole('button', { name: 'New note' }).click();
+      await expect(page.getByLabel('Note title')).toHaveValue('');
+    }
+    await page.getByLabel('Note title').fill(title);
+    await page.getByLabel('Note body').fill('Batch body');
+    await expectBrowserStoredEncryptedNote(page, title, 'Batch body');
+  }
+  await showList();
+  await notesPanel
+    .getByRole('checkbox', { name: `Select ${titles[0]}` })
+    .check();
+  // The panel is scrolled down a little, as after reaching a lower row.
+  await notesPanel.evaluate((panel) => (panel.scrollTop = 120));
+  await notesPanel
+    .getByRole('button', { name: 'Move selected to notebook' })
+    .click();
+
+  const unfiled = page
+    .getByRole('menu', { name: 'Selected note notebooks' })
+    .getByRole('menuitemcheckbox', { name: 'Unfiled' });
+  await expect(unfiled).toBeVisible();
+  // A tap at the option lands on it (not clipped above the panel).
+  // Inside the scrolled panel, which clips anything above its top edge.
   await expect
-    .poll(() => metadataStrip.evaluate((element) => element.scrollLeft))
-    .toBeGreaterThan(0);
+    .poll(async () => {
+      const [optionBox, panelBox] = await Promise.all([
+        unfiled.boundingBox(),
+        notesPanel.boundingBox()
+      ]);
+      return Boolean(optionBox && panelBox && optionBox.y >= panelBox.y - 1);
+    })
+    .toBe(true);
+  const box = await unfiled.boundingBox();
+  if (!box) throw new Error('Menu option is not visible');
+  const hit = await page.evaluate(
+    ([x, y]) =>
+      Boolean(
+        document
+          .elementFromPoint(x, y)
+          ?.closest('[aria-label="Selected note notebooks"]')
+      ),
+    [box.x + box.width / 2, box.y + box.height / 2]
+  );
+  expect(hit).toBe(true);
 });

@@ -184,6 +184,7 @@
         {:else}
           <button
             class="notebook-main"
+            title={notebook.name}
             onclick={() => (model.filterId = notebook.id)}
             oncontextmenu={(event) =>
               model.openNotebookContext(event, notebook)}

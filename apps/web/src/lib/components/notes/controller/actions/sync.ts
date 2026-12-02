@@ -47,6 +47,8 @@ interface ClearLocalSessionOptions {
 }
 
 export interface NotesSyncActionController {
+  // Incremented whenever the session is cleared (sign-out, expiry).
+  sessionGeneration: number;
   accountDisplayName: string;
   accountProfileImage: string;
   accountEmail: string;
@@ -118,6 +120,7 @@ export async function syncNow(
     return;
   }
   const token = getStoredSession()?.token ?? null;
+  const generation = controller.sessionGeneration;
   controller.hasToken = Boolean(token);
   if (!token) return;
   if (!hasStoredEncryptionKeyMaterial()) {
@@ -134,6 +137,8 @@ export async function syncNow(
   }
 
   await controller.flushPendingSave();
+  // Signed out while the last edit was being saved.
+  if (controller.sessionGeneration !== generation) return;
   recordDebugLog({
     level: 'info',
     source: 'Sync',
@@ -156,9 +161,17 @@ export async function syncNow(
   try {
     const result = await runSync(
       token,
-      controller.updateSyncProgress,
+      (progress) => {
+        // A pass from before a sign-out does not report into the new state.
+        if (controller.sessionGeneration === generation) {
+          controller.updateSyncProgress(progress);
+        }
+      },
       pullOnly ? { push: false } : {}
     );
+    // Signed out (and locked) while the pass ran: its results belong to the
+    // old session and the notes can no longer be decrypted, so drop them.
+    if (controller.sessionGeneration !== generation) return;
     if (!pullOnly) {
       controller.lastSyncRejection = '';
       controller.syncRejectionCount = 0;
@@ -194,7 +207,8 @@ export async function syncNow(
     // Keep the recorded rejection while its changes are still held back.
     if (!pullOnly) await clearSyncError();
     await recordLastSyncPass(controller.lastSyncPass);
-    await controller.refresh();
+    await refreshForSession(controller, generation);
+    if (controller.sessionGeneration !== generation) return;
     await controller.refreshRemoteSyncStatus(token);
     pollRemoteSyncStatusIfBusy(controller);
     recordDebugLog({
@@ -209,6 +223,7 @@ export async function syncNow(
     });
     syncCompleted = true;
   } catch (error) {
+    if (controller.sessionGeneration !== generation) return;
     await controller.handleSyncError(error, { pullOnly });
   } finally {
     controller.isSyncing = false;
@@ -251,8 +266,11 @@ export async function refreshAccount(
   token = getStoredSession()?.token ?? null
 ): Promise<void> {
   if (!token || !controller.hasToken) return;
+  const generation = controller.sessionGeneration;
   try {
     const account = await loadAccount(token);
+    // Signed out (or into another account) while the request was running.
+    if (controller.sessionGeneration !== generation) return;
     const storedSession = getStoredSession();
     controller.accountUsername = account.user.username;
     controller.accountEmail = account.user.email ?? '';
@@ -266,6 +284,7 @@ export async function refreshAccount(
       expiresAt: storedSession?.expiresAt ?? null
     });
   } catch (error) {
+    if (controller.sessionGeneration !== generation) return;
     if (error instanceof AuthError) {
       controller.expireSession('Sign in again to sync encrypted notes');
     }
@@ -286,8 +305,11 @@ export async function resumeOnlineSession(
     return;
   }
 
+  const generation = controller.sessionGeneration;
   try {
     const session = await validateSession(token);
+    // Signed out while validating: do not bring the old session back.
+    if (controller.sessionGeneration !== generation) return;
     controller.hasToken = true;
     controller.accountUsername = session.user.username;
     controller.accountEmail = session.user.email ?? '';
@@ -300,6 +322,7 @@ export async function resumeOnlineSession(
       expiresAt: session.expiresAt
     });
     await rememberLocalWorkspaceAccount(session.user.username);
+    if (controller.sessionGeneration !== generation) return;
     void controller.refreshAccount(token);
     if (!controller.isBrowserOnline) {
       controller.syncMessage = 'Offline';
@@ -307,6 +330,8 @@ export async function resumeOnlineSession(
     }
     await controller.syncNow();
   } catch (error) {
+    // Signed out meanwhile: nothing to report for the old session.
+    if (controller.sessionGeneration !== generation) return;
     await controller.handleSyncError(error);
   }
 }
@@ -385,8 +410,11 @@ export async function refreshRemoteSyncStatus(
   token = getStoredSession()?.token ?? null
 ): Promise<void> {
   if (!token || !controller.isBrowserOnline) return;
+  const generation = controller.sessionGeneration;
   try {
     const status = await loadSyncStatus(token);
+    // Signed out meanwhile: the answer is about the old session.
+    if (controller.sessionGeneration !== generation) return;
     controller.remoteSyncEnabled = status.remote.enabled;
     controller.remoteSyncState = status.remote.state;
     controller.remoteSyncError = status.remote.lastError ?? '';
@@ -398,7 +426,7 @@ export async function refreshRemoteSyncStatus(
         detail: status.remote.lastError
       });
       await recordSyncError(status.remote.lastError, 'Remote worker');
-      await controller.refresh();
+      await refreshForSession(controller, generation);
     } else {
       recordDebugLog({
         level: 'debug',
@@ -411,6 +439,8 @@ export async function refreshRemoteSyncStatus(
       });
     }
   } catch (error) {
+    // A late 401 for the old session must not end the new one.
+    if (controller.sessionGeneration !== generation) return;
     recordDebugLog({
       level: 'error',
       source: 'Remote worker',
@@ -418,7 +448,9 @@ export async function refreshRemoteSyncStatus(
       detail: error
     });
     await recordSyncError(error, 'Remote worker status');
-    await controller.refresh();
+    if (controller.sessionGeneration !== generation) return;
+    await refreshForSession(controller, generation);
+    if (controller.sessionGeneration !== generation) return;
     if (error instanceof AuthError) {
       controller.expireSession(error.message);
       return;
@@ -467,6 +499,21 @@ export function expireSession(
   controller.notify('error', 'Session ended', displayMessage);
 }
 
+// Refreshes the decrypted lists unless the session ended meanwhile; a sign-out
+// during the refresh (key material cleared) makes its decryption error moot.
+async function refreshForSession(
+  controller: NotesSyncActionController,
+  generation: number
+): Promise<void> {
+  if (controller.sessionGeneration !== generation) return;
+  try {
+    await controller.refresh();
+  } catch (error) {
+    if (controller.sessionGeneration !== generation) return;
+    throw error;
+  }
+}
+
 export async function handleSyncError(
   controller: NotesSyncActionController,
   error: unknown,
@@ -478,8 +525,13 @@ export async function handleSyncError(
     message: 'Sync failed',
     detail: error
   });
+  const generation = controller.sessionGeneration;
   await recordSyncError(error, 'Sync');
-  await controller.refresh();
+  // Signed out (and locked) during the await above: the notes can no longer
+  // be decrypted and the error belongs to the old session.
+  if (controller.sessionGeneration !== generation) return;
+  await refreshForSession(controller, generation);
+  if (controller.sessionGeneration !== generation) return;
 
   if (error instanceof AuthError) {
     controller.expireSession(error.message);

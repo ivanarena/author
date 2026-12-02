@@ -34,7 +34,14 @@ not sync or become API contract fields.
 `enc:v4` envelopes. It survives a locked/session-only restart and is decrypted
 only after key material is available. Version-1 plaintext `localStorage`
 recovery is migrated before removal when the key is available, or removed on a
-locked surface rather than left as plaintext.
+locked surface rather than left as plaintext. The main record (key
+`author-editor-recovery-v1`) follows the latest editor input: `inputKey` names
+the input that wrote it, so a save clears only the copy of the text it stored,
+and `draftKey` lets an unsaved draft's first save claim the record. A save that
+fails keeps its text in a record of its own (key prefix
+`author-editor-recovery-v1:failed:`) until a later save of that note succeeds;
+startup stores those into their notes, or into new notes if the note changed
+since.
 
 `secrets` stores local-only browser secrets that must not become shared API
 fields. The current entry is the trusted-device secret used to prove this
@@ -202,3 +209,35 @@ signed-in user.
 ## Migrations
 
 Server schema upgrades are tracked in `schema_migrations`. Each migration has a forward-only implementation and rollback notes in `apps/web/src/lib/server/db.ts`. Rollback means restoring the pre-upgrade SQLite/Turso backup, then rerunning `aube -F @author/web run db:check` before sending traffic back to the app.
+
+## Markdown backups
+
+Markdown export (web and Android) writes a ZIP with one `.md` file per note,
+in a folder per notebook; folder and file names are file-safe copies of the
+names. Each file starts with frontmatter:
+
+```yaml
+---
+title: 'One-line display title'
+author_format: 2
+author_title: '"Exact title, JSON-encoded"'
+author_id: 'note id'
+author_notebooks: '["Notebook name"]'
+created_at: 2026-04-30T10:00:00.000Z
+updated_at: 2026-04-30T10:00:00.000Z
+trashed_at:
+favorite: false
+tags:
+---
+```
+
+followed by a blank line, `# <title>`, a blank line, the body exactly as
+stored, and one final line break. With `author_format: 2` import restores the
+title (`author_title`, which may contain line breaks) and body exactly,
+including surrounding whitespace, also after a conversion to CRLF line endings.
+A valid `author_notebooks` list (names only; `[]` for an unfiled note) is
+authoritative, so folder names are ignored for such files. Files without
+`author_format` (older backups, other Markdown) use the legacy rules: the body
+is trimmed, a leading `# <title>` heading is dropped, and notebooks come from
+`author_notebooks` and the folder path. A note with neither title nor body is
+imported as "Untitled".

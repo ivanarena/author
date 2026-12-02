@@ -1,6 +1,7 @@
 <script lang="ts">
-  import { Copy, Download, ShieldCheck } from '@lucide/svelte';
+  import { Copy, Download, ShieldCheck, X } from '@lucide/svelte';
   import type { SettingsModalModel } from '../../controller/page-controller.svelte.js';
+  import PasswordField from './PasswordField.svelte';
 
   let { model }: { model: SettingsModalModel } = $props();
 
@@ -34,13 +35,55 @@
       </button>
     </div>
   {/if}
-  <button
-    class="settings-action"
-    type="button"
-    disabled={model.isAccountBusy}
-    onclick={model.downloadRecoveryKit}
-  >
-    <Download size={15} strokeWidth={1.8} />
-    <span>Download recovery kit</span>
-  </button>
+  {#if model.accountRecoveryEditing}
+    <form
+      class="account-form"
+      aria-label="Create recovery kit"
+      onsubmit={(event) => {
+        event.preventDefault();
+        void model.downloadRecoveryKit();
+      }}
+    >
+      <PasswordField
+        id="recovery-kit-password"
+        name="recoveryPassword"
+        label="Password"
+        value={model.recoveryPasswordValue}
+        autocomplete="current-password"
+        onValue={(value) => {
+          model.recoveryPasswordValue = value;
+          model.accountError = '';
+        }}
+      />
+      <div class="login-actions">
+        <button
+          class="settings-action"
+          type="submit"
+          disabled={model.isAccountBusy}
+        >
+          <Download size={15} strokeWidth={1.8} />
+          <span>Download recovery kit</span>
+        </button>
+        <button
+          class="settings-action"
+          type="button"
+          disabled={model.isAccountBusy}
+          onclick={model.cancelRecoveryKitDownload}
+        >
+          <X size={15} strokeWidth={1.9} />
+          <span>Cancel</span>
+        </button>
+      </div>
+    </form>
+  {:else}
+    <button
+      class="settings-action"
+      type="button"
+      disabled={model.isAccountBusy}
+      onclick={model.startRecoveryKitDownload}
+    >
+      <Download size={15} strokeWidth={1.8} />
+      <span>Download recovery kit</span>
+    </button>
+  {/if}
 </div>

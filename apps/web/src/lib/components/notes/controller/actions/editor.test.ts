@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LocalConflict, LocalNote, LocalNotebook } from '$lib/client/db';
 import type { NotesFilterId } from '../models';
-import type { ContextMenuState, EditorSnapshot } from '../ui-types';
+import type { EditorSnapshot } from '../ui-types';
 import type { NotesEditorActionController } from './editor';
 
 const mocks = vi.hoisted(() => {
@@ -32,7 +32,8 @@ vi.mock('$lib/client/db', () => ({
       }),
       delete: vi.fn(async (key: string) => {
         mocks.recoveryRecords.delete(key);
-      })
+      }),
+      toArray: vi.fn(async () => [...mocks.recoveryRecords.values()])
     }
   }
 }));
@@ -46,12 +47,16 @@ import {
   clearSensitiveWorkspace,
   clearPendingSave,
   flushPendingSave,
+  flushPendingSaveOrThrow,
   focusEditor,
   handleEditorInput,
   openDraftNote,
   redoEditorHistory,
   restoreEditorRecovery,
   selectNote,
+  showStoredNoteText,
+  replayFailedEditorWrites,
+  editorChangeCount,
   undoEditorHistory
 } from './editor';
 
@@ -115,10 +120,6 @@ function notebook(overrides: Partial<LocalNotebook> = {}): LocalNotebook {
   };
 }
 
-function contextMenu(): ContextMenuState {
-  return null;
-}
-
 function controller(
   overrides: Partial<NotesEditorActionController> = {}
 ): NotesEditorActionController {
@@ -129,8 +130,6 @@ function controller(
     canRedoEditor: false,
     canUndoEditor: false,
     conflicts: [] as LocalConflict[],
-    contextMenu: contextMenu(),
-    draftCreatePromise: null,
     editorSessionId: 0,
     filterId: 'all' as NotesFilterId,
     lastHistorySnapshot: initialSnapshot,
@@ -140,10 +139,8 @@ function controller(
     pendingSyncCount: 0,
     redoStack: [],
     saveTimer: null,
-    saveInFlight: null,
     selectedNote: null,
     selectedNoteIds: new Set<string>(),
-    selectedNotebookMenuOpen: false,
     titleInput: null,
     titleValue: '',
     trash: [],
@@ -303,7 +300,6 @@ describe('editor actions', () => {
     // The debounce fires and the save starts writing, but has not finished.
     await vi.waitFor(() => expect(mocks.updateNoteContent).toHaveBeenCalled());
     expect(model.saveTimer).toBeNull();
-    expect(model.saveInFlight).not.toBeNull();
 
     let flushed = false;
     const flush = flushPendingSave(model).then(() => {
@@ -315,7 +311,6 @@ describe('editor actions', () => {
     finishSave();
     await flush;
     expect(flushed).toBe(true);
-    await vi.waitFor(() => expect(model.saveInFlight).toBeNull());
   });
 
   it('does not make a flush wait for the list refresh after a save', async () => {
@@ -349,7 +344,76 @@ describe('editor actions', () => {
       'Switching notes right away'
     );
     finishRefresh();
-    await vi.waitFor(() => expect(model.saveInFlight).toBeNull());
+  });
+
+  it("never writes the next note's text into the previous note when switching", async () => {
+    const first = note({ id: 'note-a', title: 'A', body: 'A body' });
+    const second = note({ id: 'note-b', title: 'B', body: 'B body' });
+    const model = controller({
+      selectedNote: first,
+      titleValue: first.title,
+      bodyValue: first.body,
+      lastHistorySnapshot: { title: first.title, body: first.body }
+    });
+    let releaseFirstWrite: () => void = () => undefined;
+    mocks.updateNoteContent.mockImplementationOnce(
+      (id: string, title: string, body: string) =>
+        new Promise((resolve) => {
+          releaseFirstWrite = () => resolve(note({ id, title, body }));
+        })
+    );
+
+    handleEditorInput(model, inputEvent('A edit 1'), 'body');
+    // The debounce starts the first write, which is held.
+    await vi.waitFor(() => expect(mocks.updateNoteContent).toHaveBeenCalled());
+    const switching = selectNote(model, second);
+    // Still showing A while the switch waits: keep typing into it.
+    handleEditorInput(model, inputEvent('A edit 2'), 'body');
+    releaseFirstWrite();
+    await switching;
+    await flushPendingSave(model);
+    await vi.waitFor(() =>
+      expect(mocks.updateNoteContent).toHaveBeenCalledWith(
+        'note-a',
+        'A',
+        'A edit 2'
+      )
+    );
+
+    const writesToA = mocks.updateNoteContent.mock.calls.filter(
+      ([id]) => id === 'note-a'
+    );
+    expect(writesToA.map(([, , body]) => body)).not.toContain('B body');
+    expect(model.selectedNote?.id).toBe('note-b');
+  });
+
+  it('keeps text typed into a note deleted elsewhere as a new note', async () => {
+    const selected = note();
+    const notify = vi.fn();
+    const model = controller({
+      selectedNote: selected,
+      titleValue: selected.title,
+      bodyValue: selected.body,
+      lastHistorySnapshot: { title: selected.title, body: selected.body },
+      notify
+    });
+    mocks.updateNoteContent.mockResolvedValue(null);
+
+    handleEditorInput(model, inputEvent('Typed after the delete'), 'body');
+    await flushPendingSave(model);
+    await vi.waitFor(() => expect(mocks.createBlankNote).toHaveBeenCalled());
+
+    expect(mocks.createBlankNote).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: selected.title,
+        body: 'Typed after the delete'
+      })
+    );
+    expect(notify).toHaveBeenCalledWith(
+      'info',
+      'Note was deleted elsewhere',
+      'Your text was kept as a new note.'
+    );
   });
 
   it('restores unsaved draft recovery into a newly created local note', async () => {
@@ -389,6 +453,70 @@ describe('editor actions', () => {
     expect(model.bodyValue).toBe('Still here');
     expect(model.scheduleSync).toHaveBeenCalledWith(0);
     expect(localStorage.getItem(recoveryKey)).toBeNull();
+  });
+
+  it('keeps recovered text whose note was deleted elsewhere as a new note', async () => {
+    const notify = vi.fn();
+    const model = controller({
+      notes: [],
+      trash: [],
+      refresh: vi.fn(async () => undefined),
+      notify
+    });
+    localStorage.setItem(
+      recoveryKey,
+      JSON.stringify({
+        version: 1,
+        noteId: 'deleted-elsewhere',
+        notebookId: null,
+        title: 'Unsaved',
+        body: 'Last edit',
+        savedAt: '2026-05-29T10:10:00.000Z'
+      })
+    );
+
+    await expect(restoreEditorRecovery(model)).resolves.toBe(true);
+
+    expect(mocks.createBlankNote).toHaveBeenCalledWith({
+      title: 'Unsaved',
+      body: 'Last edit',
+      notebookId: null
+    });
+    expect(model.bodyValue).toBe('Last edit');
+    expect(notify).toHaveBeenCalledWith(
+      'info',
+      'Recovered unsaved text',
+      'Its note had been deleted, so it was kept as a new note.'
+    );
+  });
+
+  it('keeps recovered text as a new note when its note is deleted during startup', async () => {
+    const listed = note({ id: 'deleted-during-startup' });
+    const model = controller({
+      notes: [listed],
+      trash: [],
+      refresh: vi.fn(async () => undefined)
+    });
+    localStorage.setItem(
+      recoveryKey,
+      JSON.stringify({
+        version: 1,
+        noteId: listed.id,
+        notebookId: null,
+        title: listed.title,
+        body: 'Never stored',
+        savedAt: '2026-05-29T10:10:00.000Z'
+      })
+    );
+    // Deleted in another tab after the list was loaded.
+    mocks.updateNoteContent.mockResolvedValueOnce(null);
+
+    await expect(restoreEditorRecovery(model)).resolves.toBe(true);
+
+    expect(mocks.createBlankNote).toHaveBeenCalledWith(
+      expect.objectContaining({ body: 'Never stored' })
+    );
+    expect(model.bodyValue).toBe('Never stored');
   });
 
   it('keeps undo and redo snapshots plain text and schedules a save', () => {
@@ -510,5 +638,281 @@ describe('editor actions', () => {
       expect(localStorage.getItem(recoveryKey)).toBeNull()
     );
     expect(mocks.recoveryRecords.has(recoveryKey)).toBe(false);
+  });
+
+  it('files a draft in the notebook it was started in', async () => {
+    const model = controller({ filterId: 'notebook-a' as NotesFilterId });
+    openDraftNote(model);
+    handleEditorInput(model, inputEvent('Draft text'), 'body');
+    // The list moves to another notebook before the first save.
+    model.filterId = 'notebook-b' as NotesFilterId;
+
+    await flushPendingSave(model);
+
+    expect(mocks.createBlankNote).toHaveBeenCalledWith(
+      expect.objectContaining({ notebookId: 'notebook-a' })
+    );
+  });
+
+  it('retries a failed save at sign-out and throws if it fails again', async () => {
+    const selected = note({ id: 'note-retry' });
+    const model = controller({
+      selectedNote: selected,
+      titleValue: selected.title,
+      bodyValue: selected.body,
+      lastHistorySnapshot: { title: selected.title, body: selected.body }
+    });
+    mocks.updateNoteContent.mockRejectedValueOnce(new Error('disk full'));
+    handleEditorInput(model, inputEvent('Edit that failed to save'), 'body');
+    await expect(flushPendingSave(model)).rejects.toThrow('disk full');
+
+    // The editor moves on; the failed text is only in memory now.
+    openDraftNote(model);
+    mocks.updateNoteContent.mockRejectedValueOnce(new Error('still full'));
+    await expect(flushPendingSaveOrThrow(model)).rejects.toThrow('still full');
+
+    await flushPendingSaveOrThrow(model);
+    expect(mocks.updateNoteContent).toHaveBeenLastCalledWith(
+      selected.id,
+      selected.title,
+      'Edit that failed to save'
+    );
+    // Stored now: nothing left to retry.
+    mocks.updateNoteContent.mockClear();
+    await flushPendingSaveOrThrow(model);
+    expect(mocks.updateNoteContent).not.toHaveBeenCalled();
+  });
+
+  it("points a draft's newer recovery copy at the note its first save created", async () => {
+    // Editor sessions only grow in the app; module state from earlier tests
+    // must not see this one as a draft they created.
+    const model = controller({ editorSessionId: 9000 });
+    openDraftNote(model);
+    let finishInsert: () => void = () => undefined;
+    mocks.createBlankNote.mockImplementationOnce(
+      async ({ title, body }: { title: string; body: string }) => {
+        await new Promise<void>((resolve) => {
+          finishInsert = resolve;
+        });
+        return note({ id: 'held-draft', title, body });
+      }
+    );
+
+    handleEditorInput(model, inputEvent('First words'), 'body');
+    const firstSave = flushPendingSave(model);
+    await vi.waitFor(() => expect(mocks.createBlankNote).toHaveBeenCalled());
+    // Newer text reaches the recovery copy while the insert is held.
+    handleEditorInput(model, inputEvent('First words and more'), 'body');
+    await vi.waitFor(() =>
+      expect(mocks.recoveryRecords.get(recoveryKey)).toMatchObject({
+        noteId: null,
+        body: 'encrypted:First words and more'
+      })
+    );
+
+    finishInsert();
+    await firstSave;
+
+    // A reload now updates that note instead of creating a second one.
+    await vi.waitFor(() =>
+      expect(mocks.recoveryRecords.get(recoveryKey)).toMatchObject({
+        noteId: 'held-draft',
+        body: 'encrypted:First words and more'
+      })
+    );
+    clearPendingSave(model);
+  });
+
+  it('does not retry a write whose text was stored when only its refresh failed', async () => {
+    const selected = note({ id: 'note-refresh' });
+    let failRefresh: (error: Error) => void = () => undefined;
+    const refresh = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((_, reject) => {
+            failRefresh = reject;
+          })
+      )
+      .mockResolvedValue(undefined);
+    const model = controller({
+      selectedNote: selected,
+      titleValue: selected.title,
+      bodyValue: selected.body,
+      lastHistorySnapshot: { title: selected.title, body: selected.body },
+      refresh
+    });
+
+    handleEditorInput(model, inputEvent('Older text'), 'body');
+    const olderSave = flushPendingSave(model);
+    await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
+    handleEditorInput(model, inputEvent('Newer text'), 'body');
+    const newerSave = flushPendingSave(model);
+    await vi.waitFor(() =>
+      expect(mocks.updateNoteContent).toHaveBeenLastCalledWith(
+        selected.id,
+        selected.title,
+        'Newer text'
+      )
+    );
+    // The older write's list refresh fails after the newer text is stored.
+    failRefresh(new Error('refresh failed'));
+    await expect(olderSave).rejects.toThrow('refresh failed');
+    await newerSave;
+
+    mocks.updateNoteContent.mockClear();
+    await flushPendingSaveOrThrow(model);
+    expect(mocks.updateNoteContent).not.toHaveBeenCalled();
+  });
+
+  it('shows text pulled from another device when the editor has nothing pending', () => {
+    const open = note({ id: 'note-pulled', body: 'Old body' });
+    const model = controller({
+      selectedNote: open,
+      titleValue: `${open.title} `,
+      bodyValue: open.body
+    });
+    const inputs = editorChangeCount();
+
+    // Same text (the trailing space just typed is not stored): left alone.
+    showStoredNoteText(model, open, inputs);
+    expect(model.titleValue).toBe(`${open.title} `);
+
+    showStoredNoteText(model, { ...open, body: 'Pulled body' }, inputs);
+    expect(model.bodyValue).toBe('Pulled body');
+  });
+
+  it('keeps the editor text when an input landed during the refresh', () => {
+    const open = note({ id: 'note-typing', body: 'Old body' });
+    const model = controller({
+      selectedNote: open,
+      titleValue: open.title,
+      bodyValue: open.body,
+      lastHistorySnapshot: { title: open.title, body: open.body }
+    });
+    const inputs = editorChangeCount();
+    handleEditorInput(model, inputEvent('Typed meanwhile'), 'body');
+
+    showStoredNoteText(model, { ...open, body: 'Pulled body' }, inputs);
+
+    expect(model.bodyValue).toBe('Typed meanwhile');
+    clearPendingSave(model);
+  });
+
+  it('keeps the recovery copy of a failed save when a new note is started', async () => {
+    const model = controller({ editorSessionId: 9100 });
+    openDraftNote(model);
+    mocks.createBlankNote.mockRejectedValueOnce(new Error('quota exceeded'));
+    handleEditorInput(model, inputEvent('Only copy'), 'body');
+    await expect(flushPendingSave(model)).rejects.toThrow('quota exceeded');
+    await vi.waitFor(() =>
+      expect(mocks.recoveryRecords.get(recoveryKey)).toMatchObject({
+        body: 'encrypted:Only copy'
+      })
+    );
+
+    openDraftNote(model);
+    await flushPendingSave(model);
+
+    expect(mocks.recoveryRecords.get(recoveryKey)).toMatchObject({
+      body: 'encrypted:Only copy'
+    });
+    // Stored on the next try; the copy is no longer needed then.
+    await flushPendingSaveOrThrow(model);
+  });
+
+  it('keeps the newer editor text when the open note is clicked in the list', async () => {
+    const open = note({ id: 'note-reselect', body: 'Old body' });
+    const model = controller({
+      selectedNote: open,
+      titleValue: open.title,
+      bodyValue: open.body,
+      lastHistorySnapshot: { title: open.title, body: open.body }
+    });
+    handleEditorInput(model, inputEvent('Newer body'), 'body');
+
+    // The list row still holds the note as it was before the save.
+    await selectNote(model, open);
+
+    expect(model.bodyValue).toBe('Newer body');
+  });
+
+  it("does not hold back another note's pulled text while one save failed", async () => {
+    const failing = note({ id: 'note-failing' });
+    const model = controller({
+      selectedNote: failing,
+      titleValue: failing.title,
+      bodyValue: failing.body,
+      lastHistorySnapshot: { title: failing.title, body: failing.body }
+    });
+    mocks.updateNoteContent.mockRejectedValueOnce(new Error('disk full'));
+    handleEditorInput(model, inputEvent('Unsaved'), 'body');
+    await expect(flushPendingSave(model)).rejects.toThrow('disk full');
+
+    const other = note({ id: 'note-clean', body: 'Old body' });
+    await selectNote(model, other);
+    const changes = editorChangeCount();
+    showStoredNoteText(model, { ...other, body: 'Pulled body' }, changes);
+
+    expect(model.bodyValue).toBe('Pulled body');
+    await flushPendingSaveOrThrow(model);
+  });
+
+  it('keeps a failed save in a record of its own and stores it on the next start', async () => {
+    const failing = note({ id: 'note-replay' });
+    const model = controller({
+      selectedNote: failing,
+      titleValue: failing.title,
+      bodyValue: failing.body,
+      lastHistorySnapshot: { title: failing.title, body: failing.body },
+      notes: [failing]
+    });
+    mocks.updateNoteContent.mockRejectedValueOnce(new Error('disk full'));
+    handleEditorInput(model, inputEvent('Failed text'), 'body');
+    await expect(flushPendingSave(model)).rejects.toThrow('disk full');
+    const failedKey = 'author-editor-recovery-v1:failed:note-replay';
+    await vi.waitFor(() =>
+      expect(mocks.recoveryRecords.get(failedKey)).toMatchObject({
+        noteId: 'note-replay',
+        body: 'encrypted:Failed text'
+      })
+    );
+
+    // The next start (the page was reloaded before a retry).
+    mocks.updateNoteContent.mockClear();
+    await expect(replayFailedEditorWrites(model)).resolves.toBe(1);
+    expect(mocks.updateNoteContent).toHaveBeenCalledWith(
+      'note-replay',
+      failing.title,
+      'Failed text'
+    );
+    expect(mocks.recoveryRecords.has(failedKey)).toBe(false);
+    // This page still holds the failure in memory; a retry clears it.
+    await flushPendingSaveOrThrow(model);
+  });
+
+  it('skips a retry when a newer write of the same note landed first', async () => {
+    const open = note({ id: 'note-retry-order' });
+    const model = controller({
+      selectedNote: open,
+      titleValue: open.title,
+      bodyValue: open.body,
+      lastHistorySnapshot: { title: open.title, body: open.body }
+    });
+    mocks.updateNoteContent.mockRejectedValueOnce(new Error('disk full'));
+    handleEditorInput(model, inputEvent('Older text'), 'body');
+    await expect(flushPendingSave(model)).rejects.toThrow('disk full');
+
+    // A newer edit is queued before the retry and stored first.
+    handleEditorInput(model, inputEvent('Newer text'), 'body');
+    const newer = flushPendingSave(model);
+    await flushPendingSaveOrThrow(model);
+    await newer;
+
+    expect(mocks.updateNoteContent).toHaveBeenLastCalledWith(
+      open.id,
+      open.title,
+      'Newer text'
+    );
   });
 });

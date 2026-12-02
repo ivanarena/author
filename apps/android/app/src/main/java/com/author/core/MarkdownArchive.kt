@@ -80,14 +80,19 @@ fun parseNotesMarkdownImportFiles(files: List<MarkdownInputFile>): ParsedImportP
     stripCommonLeadingDirectories(
       markdownFiles.map { (it.path.ifBlank { it.name }).replace('\\', '/') }
     )
-  val notebookNames = strippedPaths.flatMap { parentSegments(it) }.distinct()
+  val notebookNames = linkedSetOf<String>()
   val notes =
     markdownFiles.mapIndexed { index, file ->
       val path = strippedPaths.getOrElse(index) { file.name }
       val parsed = parseMarkdownNote(file.text, file.name)
-      parsed.copy(
-        sourceNotebookNames = (parsed.sourceNotebookNames + parentSegments(path)).distinct()
-      )
+      // An author backup lists its notebooks exactly; its folder names are only a file-safe copy
+      // ("Field notes" in "Field-notes") and would add a second notebook. Other Markdown gets its
+      // notebooks from its folders.
+      val folderNames =
+        if (hasAuthorNotebookList(splitFrontmatter(file.text).first)) emptyList()
+        else parentSegments(path)
+      notebookNames += folderNames
+      parsed.copy(sourceNotebookNames = (parsed.sourceNotebookNames + folderNames).distinct())
     }
   return ParsedImportPayload(
     notebooks = notebookNames.map { ParsedImportNotebook(it, null, null) },
@@ -100,10 +105,15 @@ fun parseMarkdownNote(content: String, fallbackFileName: String): ParsedImportNo
   val title =
     frontmatter["title"]?.takeIf { it.isNotBlank() }
       ?: deriveTitle(body).ifBlank { titleFromFileName(fallbackFileName) }
+  val exactBody = exactArchiveBody(frontmatter, content, title)
+  // A note saved blank keeps its display title ("Untitled"): import skips notes with neither
+  // title nor body, and the backup must not lose it.
+  val exactTitle =
+    exactArchiveTitle(frontmatter)?.takeIf { it.isNotBlank() || !exactBody.isNullOrBlank() }
   return ParsedImportNote(
     sourceId = frontmatter["author_id"]?.takeIf { it.isNotBlank() },
-    title = title,
-    body = stripGeneratedHeading(body, title),
+    title = if (exactBody != null) exactTitle ?: title else title,
+    body = exactBody ?: stripGeneratedHeading(body, title),
     sourceNotebookNames = parseNotebookNames(frontmatter["author_notebooks"]),
     createdAt = parseMarkdownDate(frontmatter["created_at"]),
     updatedAt = parseMarkdownDate(frontmatter["updated_at"]),
@@ -155,15 +165,65 @@ fun writeMarkdownZip(
   return "$rootName.zip"
 }
 
+// Format 2 keeps the body byte for byte: the heading is always generated and is the only thing
+// removed on import, so leading/trailing whitespace and a body that itself starts with "# Title"
+// survive a backup and restore. Files without author_format (older backups, other apps) use the
+// legacy rules. Same format as the web app.
+private const val ARCHIVE_FORMAT = "2"
+
+private fun generatedHeading(title: String): String = "\n# $title\n\n"
+
+// The frontmatter and heading need a one-line title; the exact title (which may contain line
+// breaks) is stored JSON-encoded in author_title. Same as the web app.
+private fun singleLineTitle(title: String): String =
+  title.replace(Regex("\\s*[\\r\\n\\u0085\\u2028\\u2029]+\\s*"), " ").trim()
+
+private fun exactArchiveTitle(frontmatter: Map<String, String>): String? {
+  val encoded = frontmatter["author_title"] ?: return null
+  return runCatching { org.json.JSONTokener(encoded).nextValue() as? String }.getOrNull()
+}
+
+// Reads the body from the file as written, without the line-ending normalization used for the
+// frontmatter, so CRLF inside a note survives.
+private fun exactArchiveBody(
+  frontmatter: Map<String, String>,
+  content: String,
+  title: String,
+): String? {
+  if (frontmatter["author_format"] != ARCHIVE_FORMAT) return null
+  // The file as written uses \n; one converted to Windows line endings, \r\n around the body too.
+  val newline = if (content.startsWith("$delimiter\r\n")) "\r\n" else "\n"
+  val opening = "$delimiter$newline"
+  val closing = "$newline$delimiter$newline"
+  val closingIndex = content.indexOf(closing, opening.length - newline.length)
+  if (!content.startsWith(opening) || closingIndex == -1) return null
+  val body = content.substring(closingIndex + closing.length)
+  val heading = generatedHeading(title).replace("\n", newline)
+  // The export always adds a final line break after the body; a file without it (edited by hand)
+  // is not an exact backup.
+  if (
+    !body.startsWith(heading) ||
+      body.length < heading.length + newline.length ||
+      !body.endsWith(newline)
+  ) {
+    return null
+  }
+  return body.substring(heading.length, body.length - newline.length)
+}
+
 fun markdownNoteContent(
   note: LocalNote,
-  title: String,
+  displayTitle: String,
   notebookNames: List<String> = emptyList(),
 ): String {
-  val body = bodyWithHeading(note.body, title)
+  // A title of only line breaks has no one-line form: a blank heading would not be recognised on
+  // import (the exact title is in author_title).
+  val title = singleLineTitle(displayTitle).ifEmpty { "Untitled" }
   return listOf(
       delimiter,
       "title: \"${escapeYamlString(title)}\"",
+      "author_format: $ARCHIVE_FORMAT",
+      "author_title: \"${escapeYamlString(org.json.JSONObject.quote(note.title))}\"",
       "author_id: \"${escapeYamlString(note.id)}\"",
       "author_notebooks: \"${escapeYamlString(org.json.JSONArray(notebookNames).toString())}\"",
       "created_at: ${portableMarkdownDate(note.createdAt)}",
@@ -172,15 +232,24 @@ fun markdownNoteContent(
       "favorite: ${note.isFavorite}",
       "tags: ",
       delimiter,
-      "",
-      body.trimEnd(),
-      "",
     )
-    .joinToString("\n")
+    .joinToString("\n") + "\n" + generatedHeading(title) + note.body + "\n"
 }
 
 private fun portableMarkdownDate(value: String): String =
   runCatching { Instant.parse(value).toString() }.getOrDefault("")
+
+// A valid notebook list (even an empty one, for an unfiled note) from an author backup; a blank or
+// broken field does not count.
+private fun hasAuthorNotebookList(frontmatter: Map<String, String>): Boolean {
+  val array =
+    frontmatter["author_notebooks"]?.let { runCatching { org.json.JSONArray(it) }.getOrNull() }
+      ?: return false
+  // Every entry a name (an empty list: an unfiled note); as in the web app.
+  return (0 until array.length()).all { index ->
+    (array.opt(index) as? String)?.isNotBlank() == true
+  }
+}
 
 private fun parseNotebookNames(value: String?): List<String> {
   if (value.isNullOrBlank()) return emptyList()
@@ -188,7 +257,8 @@ private fun parseNotebookNames(value: String?): List<String> {
       val array = org.json.JSONArray(value)
       buildList {
           for (index in 0 until array.length()) {
-            array.optString(index).trim().takeIf(String::isNotBlank)?.let(::add)
+            // Names only: optString would turn a number into a notebook name.
+            (array.opt(index) as? String)?.trim()?.takeIf(String::isNotBlank)?.let(::add)
           }
         }
         .distinct()
@@ -206,11 +276,12 @@ private fun splitFrontmatter(content: String): Pair<Map<String, String>, String>
   return parseSimpleYaml(raw) to body
 }
 
+// [^\n], not ".": a value may contain U+2028/U+2029, which "." does not match.
 private fun parseSimpleYaml(source: String): Map<String, String> =
   source
     .lineSequence()
     .mapNotNull { line ->
-      val match = Regex("^([A-Za-z0-9_-]+):\\s*(.*)$").find(line) ?: return@mapNotNull null
+      val match = Regex("^([A-Za-z0-9_-]+):\\s*([^\\n]*)$").find(line) ?: return@mapNotNull null
       match.groupValues[1] to unquoteYamlString(match.groupValues[2].trim())
     }
     .toMap()
@@ -258,18 +329,6 @@ private fun stripGeneratedHeading(body: String, title: String): String {
   val escaped = Regex.escape(title.trim())
   if (escaped.isEmpty()) return body.trim()
   return body.replace(Regex("^\\s*#\\s+$escaped\\s*\\n+", RegexOption.IGNORE_CASE), "").trim()
-}
-
-private fun bodyWithHeading(body: String, title: String): String {
-  val trimmed = body.trim()
-  if (title.isBlank()) return trimmed
-  if (
-    Regex("^#\\s+${Regex.escape(title.trim())}\\s*(?:\\n|$)", RegexOption.IGNORE_CASE)
-      .containsMatchIn(trimmed)
-  ) {
-    return trimmed
-  }
-  return if (trimmed.isBlank()) "# $title" else "# $title\n\n$trimmed"
 }
 
 private fun stripCommonLeadingDirectories(paths: List<String>): List<String> {

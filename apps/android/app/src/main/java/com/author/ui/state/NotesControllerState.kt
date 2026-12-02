@@ -9,8 +9,11 @@ import com.author.core.filterNotesForView
 import com.author.core.groupNotes
 import com.author.core.sortNotes
 
+val NotesController.activeNotebookIds: Set<String>
+  get() = notebooks.filter { it.deletedAt == null }.map { it.id }.toSet()
+
 val NotesController.notebookCounts: Map<String, Int>
-  get() = countNotesByNotebook(notes)
+  get() = countNotesByNotebook(notes, activeNotebookIds)
 
 val NotesController.unfiledCount: Int
   get() = notebookCounts[""] ?: 0
@@ -23,9 +26,10 @@ val NotesController.visibleNotes: List<LocalNote>
     sortNotes(
       filterNotesBySearch(
         filterNotesByAdvancedFilters(
-          filterNotesForView(notes, trash, filterId),
+          filterNotesForView(notes, trash, filterId, activeNotebookIds),
           noteFilterNotebookIds,
           noteFilterDateRanges,
+          activeNotebookIds = activeNotebookIds,
         ),
         searchValue,
       ),
@@ -82,9 +86,11 @@ internal fun compactEditorSyncStatus(
     remoteSyncState == "error" -> EditorSyncStatus("Sync failed", EditorSyncTone.Error)
     isSyncing -> EditorSyncStatus("Syncing", EditorSyncTone.Neutral)
     noteStatus == null -> EditorSyncStatus("Unsaved draft", EditorSyncTone.Neutral)
+    // Signed out, notes never leave the device, so "pending" is the resting state, not work.
+    !hasToken -> EditorSyncStatus("Saved on device", EditorSyncTone.Success)
     noteStatus == "pending" || pendingSyncCount > 0 ->
       EditorSyncStatus("Saving", EditorSyncTone.Neutral)
-    hasToken && remoteSyncEnabled -> EditorSyncStatus("Synced", EditorSyncTone.Success)
+    remoteSyncEnabled -> EditorSyncStatus("Synced", EditorSyncTone.Success)
     else -> EditorSyncStatus("Changes saved", EditorSyncTone.Success)
   }
 

@@ -106,28 +106,35 @@ function formatMetadataDate(iso: string | null): string {
   });
 }
 
-function noteSyncStatusLabel(note: LocalNote): string {
+// Signed out, notes never leave the device, so "pending" is their resting
+// state rather than queued work.
+function noteSyncStatusLabel(note: LocalNote, signedIn: boolean): string {
   if (note.syncStatus === 'synced') return 'Synced';
   if (note.syncStatus === 'conflict') return 'Conflict';
   if (note.syncStatus === 'deleted') return 'Deleted';
-  return 'Pending sync';
+  return signedIn ? 'Pending sync' : 'Saved on device';
 }
 
-function formatLastSynced(iso: string | null, deviceName: string): string {
-  if (!iso) return 'Not synced yet';
+function formatLastSynced(
+  iso: string | null,
+  deviceName: string,
+  signedIn: boolean
+): string {
+  if (!iso) return signedIn ? 'Not synced yet' : 'Sign in to sync';
   return `${formatMetadataDate(iso)} by ${deviceName}`;
 }
 
 export function metadataRowsForNote(
   note: LocalNote,
   wordCount = countWords(`${note.title} ${note.body}`),
-  deviceName = 'Unknown device'
+  deviceName = 'Unknown device',
+  signedIn = true
 ): MetadataRow[] {
   return [
-    { label: 'Status', value: noteSyncStatusLabel(note) },
+    { label: 'Status', value: noteSyncStatusLabel(note, signedIn) },
     {
       label: 'Last synced',
-      value: formatLastSynced(note.lastSyncedAt, deviceName)
+      value: formatLastSynced(note.lastSyncedAt, deviceName, signedIn)
     },
     { label: 'Last updated', value: formatMetadataDate(note.updatedAt) },
     { label: 'Created', value: formatMetadataDate(note.createdAt) },
@@ -140,17 +147,24 @@ export function metadataRowsForNote(
 
 export function editorMetadataRowsForNote(
   note: LocalNote,
-  deviceName: string
+  deviceName: string,
+  signedIn = true
 ): MetadataRow[] {
-  return [
-    { label: 'Status', value: noteSyncStatusLabel(note) },
-    {
+  const rows: MetadataRow[] = [
+    { label: 'Status', value: noteSyncStatusLabel(note, signedIn) }
+  ];
+  // Signed out, "Not synced yet" would only repeat the status.
+  if (signedIn || note.lastSyncedAt !== null) {
+    rows.push({
       label: 'Last synced',
       value:
         note.lastSyncedAt === null
           ? 'Not synced yet'
-          : `Synced ${formatLastSynced(note.lastSyncedAt, deviceName)}`
-    },
+          : `Synced ${formatLastSynced(note.lastSyncedAt, deviceName, signedIn)}`
+    });
+  }
+  return [
+    ...rows,
     {
       label: 'Last updated',
       value: `Updated ${formatMetadataDate(note.updatedAt)}`

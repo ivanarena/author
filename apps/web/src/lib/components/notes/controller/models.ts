@@ -61,6 +61,12 @@ export interface AppNotification {
   kind: 'success' | 'error' | 'info';
   title: string;
   message: string;
+  actionLabel?: string;
+}
+
+export interface NotificationAction {
+  label: string;
+  run: () => void | Promise<void>;
 }
 
 export interface MetadataRow {
@@ -95,6 +101,7 @@ export interface NotebookSidebarModel {
 }
 
 export interface NoteListPanelModel {
+  contextMenu: ContextMenuState;
   visibleNoteGroups: NoteGroup[];
   visibleNotes: LocalNote[];
   notebooks: LocalNotebook[];
@@ -116,7 +123,6 @@ export interface NoteListPanelModel {
   currentTime: Date;
   syncIndicator: SyncIndicator;
   newNote: () => void | Promise<void>;
-  changeSort: (event: Event) => void;
   setNoteSort: (sort: NoteSort) => void;
   setNoteGroup: (group: NoteGroupBy) => void;
   selectNote: NoteCallback;
@@ -146,6 +152,7 @@ export interface NoteListPanelModel {
 export interface NavigationDockModel
   extends NotebookSidebarModel, NoteListPanelModel {
   menusOpen: boolean;
+  focusNoteSearch: () => Promise<void>;
   accountMenuOpen: boolean;
   settingsOpen: boolean;
   hasToken: boolean;
@@ -204,6 +211,7 @@ export interface NavigationDockModel
 }
 
 export interface EditorPaneModel {
+  isLocking: boolean;
   selectedNote: LocalNote | null;
   titleValue: string;
   bodyValue: string;
@@ -269,6 +277,8 @@ export interface SettingsModalModel {
   accountRecoveryCodeValue: string;
   accountProfileEditing: boolean;
   accountPasswordEditing: boolean;
+  accountRecoveryEditing: boolean;
+  recoveryPasswordValue: string;
   accountTotpEditing: boolean;
   accountDeleteEditing: boolean;
   accountTotpSecret: string;
@@ -293,7 +303,6 @@ export interface SettingsModalModel {
   importBanner: ImportBanner | null;
   compactView: boolean;
   theme: Theme;
-  resolvedTheme: ResolvedTheme;
   settingsSection: SettingsSection;
   editorZoom: number;
   editorFont: EditorFont;
@@ -345,6 +354,8 @@ export interface SettingsModalModel {
   removeAccountProfileImage: () => void | Promise<void>;
   changeAccountPassword: () => void | Promise<void>;
   downloadRecoveryKit: () => void | Promise<void>;
+  startRecoveryKitDownload: () => void;
+  cancelRecoveryKitDownload: () => void;
   saveAccountTotp: () => void | Promise<void>;
   saveDeviceName: () => void | Promise<void>;
   setEncryptionKeyStorageMode: (mode: EncryptionKeyMaterialStorageMode) => void;
@@ -370,7 +381,6 @@ export interface SettingsModalModel {
   startMarkdownImport: () => void;
   handleMarkdownImport: (event: Event) => void | Promise<void>;
   toggleCompactView: () => void;
-  toggleTheme: () => void;
   setThemeChoice: (theme: Theme) => void;
   setEditorFont: (font: EditorFont) => void;
   setEditorTextSize: (size: number) => void;
@@ -405,6 +415,7 @@ export interface ContextMenuModel {
   contextNotebookMetadataRows: (notebook: LocalNotebook) => MetadataRow[];
   contextTrashNote: NoteCallback;
   contextShareNote: NoteCallback;
+  contextToggleFavorite: NoteCallback;
   contextRestoreNote: NoteCallback;
   contextRestorePreviousNoteVersion: NoteCallback;
   contextDeleteNotePermanently: NoteCallback;
@@ -446,4 +457,16 @@ export interface ConflictDialogModel {
 export interface NotificationStackModel {
   notifications: AppNotification[];
   dismissNotification: (id: string) => void;
+  runNotificationAction: (id: string) => void;
+}
+
+export interface ConfirmRequest {
+  title: string;
+  message: string;
+  confirmLabel: string;
+}
+
+export interface ConfirmDialogModel {
+  confirmRequest: ConfirmRequest | null;
+  answerConfirm: (confirmed: boolean) => void;
 }

@@ -145,7 +145,6 @@
     padding: 14px;
     background: var(--panel);
     border: 0;
-    border: 0;
     border-radius: var(--radius-panel);
     visibility: hidden;
     opacity: 0;
@@ -181,29 +180,49 @@
     padding: 14px;
   }
 
+  /* Fixed height so the dialog does not jump when switching sections; the
+     section content scrolls under the tab strip. */
   .settings-modal {
+    height: min(760px, calc(100vh - 28px));
+    height: min(760px, calc(100dvh - 28px));
     max-height: calc(100vh - 28px);
     max-height: calc(100dvh - 28px);
-    overflow: auto;
   }
 
   .settings-panel {
     max-height: none;
+    min-height: 0;
   }
 
   .settings-body {
     grid-template-columns: 1fr;
+    grid-template-rows: auto minmax(0, 1fr);
   }
 
+  /* One scrollable row of full-width tabs instead of a 4-column grid that
+     truncated labels and wrapped the fifth tab alone. */
   .settings-menu {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    display: flex;
+    flex-direction: row;
+    gap: 4px;
+    overflow-x: auto;
     border-right: 0;
     border-bottom: 0;
     padding: 12px 12px 14px;
+    scrollbar-width: none;
+  }
+
+  .settings-menu::-webkit-scrollbar {
+    display: none;
   }
 
   .settings-menu-item {
-    grid-template-columns: auto minmax(0, 1fr);
+    flex: 0 0 auto;
+    grid-template-columns: auto auto;
+  }
+
+  .settings-menu-action {
+    margin-top: 0;
   }
 
   .settings-menu-item svg:last-child {
@@ -229,6 +248,12 @@
   .notebook-actions {
     opacity: 1;
     pointer-events: auto;
+  }
+
+  /* The always-visible rename/delete buttons get their own column instead
+     of covering long notebook names. */
+  .notebook-row {
+    --nav-trailing-width: 88px;
   }
 
   .notebook-trailing .nav-count {
@@ -264,15 +289,58 @@
     --side-menu-width: calc(100vw - 16px);
   }
 
+  /* Stack notebooks above notes: side by side, a 132px column truncated
+     every notebook name and squeezed the note rows. */
   .menu-panels {
-    grid-template-columns: 132px minmax(0, 1fr);
-    grid-template-rows: minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, auto) minmax(0, 1fr);
     gap: var(--space-2);
     padding: 8px;
   }
 
-  nav,
-  .note-list {
+  /* Capped so the note list keeps most of the height; longer notebook lists
+     scroll, with Trash pinned at the bottom (below; not on short screens,
+     which also lower the cap). */
+  .menu-panels .notebooks {
+    max-height: 36vh;
+    max-height: 36dvh;
+  }
+
+  /* Tighter rows so the stacked list shows Trash on short phones too. */
+  .notebooks nav {
+    gap: 2px;
+  }
+
+  .notebooks .nav-row,
+  .notebooks .nav-main,
+  .notebooks .notebook-main {
+    min-height: 42px;
+  }
+
+  /* Long notebook names get two lines rather than an early ellipsis. */
+  .notebook-main span {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  /* Trash stays reachable however many notebooks scroll above it. */
+  .notebooks nav > .nav-row:last-child {
+    position: sticky;
+    z-index: 1;
+    bottom: 0;
+    background: var(--panel);
+    box-shadow: 0 -1px 0 var(--line);
+  }
+
+  .notebooks nav > .nav-row:last-child:is(.active, :hover, :focus-within) {
+    background: linear-gradient(var(--hover), var(--hover)), var(--panel);
+  }
+
+  nav {
     --nav-trailing-width: 32px;
   }
 
@@ -309,21 +377,167 @@
   .notebooks {
     border-right: 0;
     border-bottom: 0;
-    border-radius: var(--radius-lg) 0 0 var(--radius-lg);
+    border-radius: var(--radius-lg) var(--radius-lg) 0 0;
   }
 
   .notes {
-    border-radius: 0 var(--radius-lg) var(--radius-lg) 0;
+    border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+  }
+
+  /* The popover would otherwise hang off the panel edge and be clipped. Its
+     height is capped to the panel by NoteListPanel (--sort-popover-max). */
+  .notes-toolbar .sort-popover {
+    left: 0;
+    right: 0;
+    width: auto;
+  }
+
+  /* Selection controls and batch actions get a row each instead of
+     overlapping. */
+  .notes .batch-actions {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    justify-self: start;
   }
 
   .note-row {
     grid-template-columns: auto minmax(0, 1fr);
   }
 
+  /* Compact rows stay one line: a single More button (the note menu has the
+     same actions) instead of a second row of buttons. */
+  .compact .note-row {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+  }
+
+  .compact .row-actions {
+    grid-column: 3;
+    grid-row: 1;
+    margin: 0;
+    padding: 0 6px 0 0;
+  }
+
+  .compact .row-actions > :not(.row-more) {
+    display: none;
+  }
+
+  .compact .row-more {
+    display: inline-grid;
+  }
+
+  /* Dates stack instead of wrapping with a dangling separator. */
+  .note-context {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0;
+  }
+
+  .note-context time + time::before {
+    content: none;
+  }
+
+  /* In flow under the dates, not laid over them. */
   .row-actions {
-    position: absolute;
-    right: 0;
-    bottom: var(--space-2);
-    padding-right: var(--space-2);
+    grid-column: 2;
+    justify-content: flex-start;
+    gap: 4px;
+    margin-top: -10px;
+    padding: 0 0 8px 10px;
+  }
+
+  /* Text-only tabs so all five fit a phone width; the strip still scrolls
+     on narrower screens. */
+  .settings-menu-item {
+    grid-template-columns: auto;
+  }
+
+  .settings-menu-item svg {
+    display: none;
+  }
+
+  /* Clear of the dock buttons (8px inset + button + gap). The stack lives
+     outside .app-shell, so --side-menu-left is not available here. */
+  .notification-stack {
+    left: calc(16px + var(--control-height));
+    right: 8px;
+    width: auto;
+    transform: none;
+  }
+}
+
+/* Short phone screens (landscape, keyboard open). */
+@media (max-width: 720px) and (max-height: 560px) {
+  /* The search, sort and selection rows would leave the list almost no
+     height: the whole panel scrolls instead, controls and notes together. */
+  .menu-panels .notes {
+    overflow-y: auto;
+    scrollbar-width: none;
+  }
+
+  .menu-panels .notes::-webkit-scrollbar {
+    display: none;
+  }
+
+  .menu-panels .notes .note-list {
+    flex: none;
+    overflow: visible;
+  }
+
+  /* Too short to pin Trash: it would cover the rows it scrolls over and
+     leave them out of reach. */
+  .notebooks nav > .nav-row:last-child {
+    position: static;
+    box-shadow: none;
+  }
+}
+
+/* Short and upright (keyboard open): give the note list the room and let the
+   notebook pane scroll in less. */
+@media (max-width: 720px) and (max-height: 560px) and (orientation: portrait) {
+  .menu-panels .notebooks {
+    max-height: 26vh;
+    max-height: 26dvh;
+  }
+
+  /* While a search is active here, the results get most of the space; the
+     notebook list shrinks to a compact scrolling strip, so switching notebooks
+     still works. Keyed to the search having text, not focus, so the layout
+     does not shift when tapping a result. */
+  .menu-panels:has(.notes-toolbar input:not(:placeholder-shown)) .notebooks {
+    gap: 6px;
+    max-height: 54px;
+    padding-block: 4px;
+  }
+
+  .menu-panels:has(.notes-toolbar input:not(:placeholder-shown)) .notes {
+    gap: 8px;
+  }
+
+  .menu-panels:has(.notes-toolbar input:not(:placeholder-shown)) .sync-line {
+    display: none;
+  }
+
+  .menu-panels:has(.notes-toolbar input:not(:placeholder-shown))
+    .notebooks
+    > .icon-row {
+    display: none;
+  }
+}
+
+/* Short and wide (a phone held sideways): stacked, the note list would get
+   almost no height; side by side, both panes get the full height. */
+@media (max-width: 720px) and (max-height: 560px) and (orientation: landscape) {
+  .menu-panels {
+    grid-template-columns: minmax(150px, 36%) minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+  }
+
+  .menu-panels .notebooks {
+    max-height: none;
+    border-radius: var(--radius-lg) 0 0 var(--radius-lg);
+  }
+
+  .menu-panels .notes {
+    border-radius: 0 var(--radius-lg) var(--radius-lg) 0;
   }
 }

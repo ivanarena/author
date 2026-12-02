@@ -58,6 +58,30 @@ function normalizedUsername(username: string): string {
   return username.trim().toLowerCase();
 }
 
+/**
+ * The stored key material, or null. Unlike getEncryptionKeyMaterial it never
+ * creates a key: decrypting with a fresh key cannot succeed, and doing so
+ * after a sign-out would leave a stray local key behind.
+ */
+export function peekEncryptionKeyMaterial(): string | null {
+  const currentStorage = storage();
+  const sessionMaterial = sessionStorageSafe()?.getItem(
+    ENCRYPTION_KEY_MATERIAL_STORAGE_KEY
+  );
+  if (sessionMaterial) return sessionMaterial;
+  const stored = currentStorage?.getItem(ENCRYPTION_KEY_MATERIAL_STORAGE_KEY);
+  if (stored) {
+    if (
+      getEncryptionKeyMaterialStorageMode() === 'session' &&
+      isSyncKeyMaterial(stored)
+    ) {
+      return null;
+    }
+    return stored;
+  }
+  return currentStorage ? null : (volatileKeyMaterial ?? null);
+}
+
 export function getEncryptionKeyMaterial(): string {
   const currentStorage = storage();
   const currentSessionStorage = sessionStorageSafe();
@@ -241,6 +265,25 @@ export async function rewrapKeyringForPassword(
     await keyMaterialFromPassword(username, password),
     undefined,
     existingRecoveryWrap
+  );
+}
+
+/**
+ * An account keyring with a password wrap next to the recovery wrap of a new
+ * kit, for accounts whose keyring has no password wrap yet: the server
+ * accepts it only with a proof of the same password.
+ */
+export async function wrapKeyringForPasswordAndRecovery(
+  keyMaterial: string,
+  username: string,
+  password: string,
+  recoveryKit: E2eeRecoveryKit
+): Promise<string> {
+  return wrapKeyringMaterial(
+    keyMaterial,
+    await keyMaterialFromPassword(username, password),
+    undefined,
+    recoveryKit.recoveryWrap
   );
 }
 

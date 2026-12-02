@@ -1,11 +1,11 @@
 <script lang="ts">
+  import { moveMenuFocus } from '../menu-keyboard';
+  import { tick } from 'svelte';
   import {
     Check,
     ChevronRight,
-    Moon,
     Palette,
     Rows3,
-    Sun,
     ZoomIn,
     ZoomOut
   } from '@lucide/svelte';
@@ -17,6 +17,8 @@
 
   let { model }: { model: SettingsModalModel } = $props();
   let fontMenuOpen = $state(false);
+  let fontTrigger = $state<HTMLButtonElement | null>(null);
+  let fontPopover = $state<HTMLElement | null>(null);
 
   const themeOptions: Array<{ value: Theme; label: string }> = [
     { value: 'system', label: 'Auto' },
@@ -54,7 +56,58 @@
 
   function chooseFont(font: EditorFont): void {
     model.setEditorFont(font);
+    closeFontMenu();
+  }
+
+  function closeFontMenu(): void {
     fontMenuOpen = false;
+    fontTrigger?.focus();
+  }
+
+  function fontOptions(): HTMLElement[] {
+    return Array.from(
+      fontPopover?.querySelectorAll<HTMLElement>('[role="option"]') ?? []
+    );
+  }
+
+  async function openFontMenu(focusSelected: boolean): Promise<void> {
+    fontMenuOpen = true;
+    if (!focusSelected) return;
+    await tick();
+    const options = fontOptions();
+    (
+      options.find(
+        (option) => option.getAttribute('aria-selected') === 'true'
+      ) ?? options[0]
+    )?.focus();
+  }
+
+  function toggleFontMenu(event: MouseEvent): void {
+    if (fontMenuOpen) {
+      fontMenuOpen = false;
+      return;
+    }
+    // detail is 0 for keyboard activation: move focus into the list then.
+    void openFontMenu(event.detail === 0);
+  }
+
+  function handleFontTriggerKeydown(event: KeyboardEvent): void {
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      void openFontMenu(true);
+    } else if (event.key === 'Escape' && fontMenuOpen) {
+      // Close the list only, not the whole Settings dialog.
+      event.stopPropagation();
+      closeFontMenu();
+    }
+  }
+
+  function handleFontListKeydown(event: KeyboardEvent): void {
+    if (moveMenuFocus(event, fontOptions())) return;
+    if (event.key === 'Escape') {
+      event.stopPropagation();
+      closeFontMenu();
+    }
   }
 </script>
 
@@ -72,15 +125,6 @@
   >
     <Rows3 size={15} strokeWidth={1.8} />
     <span>Compact notes</span>
-  </button>
-  <button class="settings-action" onclick={model.toggleTheme}>
-    {#if model.resolvedTheme.startsWith('dark')}
-      <Sun size={15} strokeWidth={1.8} />
-      <span>Light mode</span>
-    {:else}
-      <Moon size={15} strokeWidth={1.8} />
-      <span>Dark mode</span>
-    {/if}
   </button>
 </div>
 
@@ -126,7 +170,9 @@
         type="button"
         aria-haspopup="listbox"
         aria-expanded={fontMenuOpen}
-        onclick={() => (fontMenuOpen = !fontMenuOpen)}
+        bind:this={fontTrigger}
+        onclick={toggleFontMenu}
+        onkeydown={handleFontTriggerKeydown}
       >
         <span style={`font-family: ${selectedFontOption.css}`}
           >{selectedFontOption.label}</span
@@ -143,6 +189,8 @@
           role="listbox"
           aria-labelledby="font-select-label"
           tabindex="-1"
+          bind:this={fontPopover}
+          onkeydown={handleFontListKeydown}
         >
           {#each model.editorFontOptions as option}
             <button

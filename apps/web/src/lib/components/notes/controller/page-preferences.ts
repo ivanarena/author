@@ -64,7 +64,10 @@ export const EDITOR_FONT_OPTIONS: EditorFontOption[] = [
 
 export function getStoredSort(): NoteSort {
   const stored = localStorage.getItem(SORT_KEY);
-  return stored === 'az' || stored === 'za' || stored === 'date-desc'
+  return stored === 'az' ||
+    stored === 'za' ||
+    stored === 'date-desc' ||
+    stored === 'created-desc'
     ? stored
     : 'date-desc';
 }

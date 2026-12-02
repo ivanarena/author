@@ -41,6 +41,7 @@ import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
 import com.author.core.LocalConflict
 import com.author.ui.common.*
+import com.author.ui.state.ConfirmRequest
 import com.author.ui.state.NotesController
 import com.author.ui.theme.AppTextSize
 import kotlinx.coroutines.launch
@@ -410,24 +411,35 @@ internal fun NotificationStack(controller: NotesController) {
 @Composable
 private fun NotificationContent(notification: AppNotification, controller: NotesController) {
   val colors = notificationColors(notification.kind)
+  // Everything is centred on one axis so the title, action and dismiss button line up; the dot
+  // sits on the title line and the message is indented to the title.
   Row(
-    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 11.dp),
-    verticalAlignment = Alignment.Top,
-    horizontalArrangement = Arrangement.spacedBy(10.dp),
+    Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(start = 14.dp, end = 6.dp),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(8.dp),
   ) {
-    Box(Modifier.padding(top = 4.dp).size(9.dp).clip(RectangleShape).background(colors.accent))
-    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-      Text(
-        notification.title,
-        color = colors.content,
-        fontWeight = FontWeight.SemiBold,
-        fontSize = AppTextSize.Body,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-      )
+    Column(
+      Modifier.weight(1f).padding(vertical = 10.dp),
+      verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        Box(Modifier.size(8.dp).clip(RectangleShape).background(colors.accent))
+        Text(
+          notification.title,
+          color = colors.content,
+          fontWeight = FontWeight.SemiBold,
+          fontSize = AppTextSize.Body,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
       if (notification.message.isNotBlank()) {
         Text(
           notification.message,
+          modifier = Modifier.padding(start = 18.dp),
           color = colors.content.copy(alpha = 0.72f),
           fontSize = AppTextSize.Label,
           lineHeight = AppTextSize.Body,
@@ -445,7 +457,7 @@ private fun NotificationContent(notification: AppNotification, controller: Notes
     }
     AppIconButton(
       onClick = { controller.dismissNotification(notification.id) },
-      modifier = Modifier.size(32.dp),
+      modifier = Modifier.size(40.dp),
     ) {
       Icon(
         Icons.Outlined.Close,
@@ -501,3 +513,28 @@ private data class NotificationColors(
   val accent: Color,
   val border: Color,
 )
+
+@Composable
+internal fun ConfirmDialog(controller: NotesController, request: ConfirmRequest) {
+  AppModal(onDismissRequest = { controller.answerConfirm(false) }) {
+    AppModalTitle(request.title, onDismiss = { controller.answerConfirm(false) })
+    Text(
+      request.message,
+      color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f),
+      fontSize = AppTextSize.Body,
+    )
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+      ModalActionButton(
+        "Cancel",
+        modifier = Modifier.weight(1f),
+        onClick = { controller.answerConfirm(false) },
+      )
+      ModalActionButton(
+        request.confirmLabel,
+        modifier = Modifier.weight(1f),
+        destructive = true,
+        onClick = { controller.answerConfirm(true) },
+      )
+    }
+  }
+}

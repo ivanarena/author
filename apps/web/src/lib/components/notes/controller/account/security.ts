@@ -120,12 +120,25 @@ export async function downloadRecoveryKit(
     controller.accountMessage = 'Recovery kit downloaded. Save the code.';
     controller.notify('success', 'Recovery kit downloaded', 'Save the code.');
   } catch (error) {
-    controller.accountError =
-      error instanceof Error ? error.message : 'Could not create recovery kit';
+    controller.accountError = recoveryKitErrorMessage(error);
     controller.notify('error', 'Recovery kit failed', controller.accountError);
   } finally {
     controller.isAccountBusy = false;
   }
+}
+
+// The server answers 409 when the password proof or the expected keyring
+// does not match; its wording is about the protocol, not the user.
+function recoveryKitErrorMessage(error: unknown): string {
+  if (
+    error instanceof Error &&
+    (error as Error & { status?: unknown }).status === 409
+  ) {
+    return 'Wrong password, or your account changed on another device. Try again.';
+  }
+  return error instanceof Error
+    ? error.message
+    : 'Could not create recovery kit';
 }
 
 export async function changeAccountPassword(

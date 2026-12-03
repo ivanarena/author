@@ -1924,7 +1924,14 @@ class NotesController(private val repository: NotesRepository, private val scope
         throw error
       } catch (error: Throwable) {
         if (generation != sessionGeneration) return@launch
-        accountError = error.message ?: "Could not create recovery kit"
+        // The server answers 409 when the password proof or the expected keyring does not match;
+        // its wording is about the protocol, not the user. Same text as the web app.
+        accountError =
+          if (error is SyncHttpException && error.status == 409) {
+            "Wrong password, or your account changed on another device. Try again."
+          } else {
+            error.message ?: "Could not create recovery kit"
+          }
         notify("error", "Recovery kit failed", accountError)
       } finally {
         isRecoveryKitBusy = false

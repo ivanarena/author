@@ -325,6 +325,35 @@ describe('account security actions', () => {
     expect(model.accountRecoveryCodeValue).toBe('author-recovery-v1-code');
   });
 
+  it('says the password was wrong when the server rejects the kit', async () => {
+    mocks.getStoredSession.mockReturnValue({
+      token: 'session-token',
+      user: {
+        username: 'owner',
+        email: null,
+        displayName: null,
+        twoFactorEnabled: false
+      },
+      expiresAt: null
+    });
+    mocks.updateE2eeKeyring.mockRejectedValueOnce(
+      Object.assign(
+        new Error('Keyring authorization or current value did not match'),
+        { status: 409 }
+      )
+    );
+    const downloadBlob = vi.fn();
+    const model = controller({ downloadBlob });
+    model.recoveryPasswordValue = 'wrong password';
+
+    await downloadRecoveryKit(model);
+
+    expect(model.accountError).toBe(
+      'Wrong password, or your account changed on another device. Try again.'
+    );
+    expect(downloadBlob).not.toHaveBeenCalled();
+  });
+
   it('adds a password wrap before handing out a kit for an older keyring', async () => {
     mocks.getStoredSession.mockReturnValue({
       token: 'session-token',

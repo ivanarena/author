@@ -1,4 +1,4 @@
-FROM node:24-slim@sha256:242549cd46785b480c832479a730f4f2a20865d61ea2e404fdb2a5c3d3b73ecf AS builder
+FROM node:24.23.0-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS builder
 
 WORKDIR /app
 
@@ -25,7 +25,7 @@ RUN install_succeeded=0; \
     fi \
     && aube -F @author/web run build
 
-FROM node:24-alpine@sha256:a34ab6d7f6f4813f4d0c5469d74685604b962fbdbf5793a7bc7b4998ecb867c8 AS runtime-deps
+FROM node:24.23.0-alpine@sha256:c20202e30389495313c0525dea9595a486ff2b09dda6bdf40bf95706e2498a54 AS runtime-deps
 
 WORKDIR /app
 
@@ -57,7 +57,7 @@ RUN aube --filter-prod @author/runtime install --prod --frozen-lockfile \
       /usr/local/lib/node_modules/npm \
       /opt/yarn*
 
-FROM node:24-alpine@sha256:a34ab6d7f6f4813f4d0c5469d74685604b962fbdbf5793a7bc7b4998ecb867c8 AS runtime
+FROM node:24.23.0-alpine@sha256:c20202e30389495313c0525dea9595a486ff2b09dda6bdf40bf95706e2498a54 AS runtime
 
 LABEL org.opencontainers.image.title="author" \
   org.opencontainers.image.source="https://github.com/ivanarena/author" \
